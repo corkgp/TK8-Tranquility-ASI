@@ -66,7 +66,7 @@ All options can be toggled live in-game without restarting or requiring UE4SS, a
 
 ### In-Game Overlay & Notifications
 
-* Configure all options in real time via a Dear ImGui menu saved automatically to `TekkenTranquility.ini` next to the `.asi`.
+* Configure all options in real time via a Dear ImGui menu saved automatically to `Tranquility.ini` next to the `.asi`.
 
 * Includes rebindable hotkeys, an optional startup confirmation badge, and an enable/disable status overlay with adjustable duration and corner or custom draggable positioning.
 
@@ -88,7 +88,7 @@ All options can be toggled live in-game without restarting or requiring UE4SS, a
 
    *(If `dinput8.dll` is already used by another mod, it can be renamed to `version.dll`, `winmm.dll`, `dsound.dll`, `dxgi.dll`, `d3d12.dll`, or `xinput1_4.dll`.)*
 
-2. Download the latest `TekkenTranquility.asi` from the **Releases** page and place it in the same `Win64` folder (or a `scripts` / `plugins` subfolder supported by Ultimate ASI Loader).
+2. Download the latest `Tranquility.asi` from the **Releases** page and place it in the same `Win64` folder (or a `scripts` / `plugins` subfolder supported by Ultimate ASI Loader).
 
 3. Launch **Tekken 8**. On first launch, follow the shortcut setup prompt and press your configured menu shortcut (default `L-Ctrl + F7`) to customize which ranked and player elements to hide.
 
@@ -102,7 +102,7 @@ All options can be toggled live in-game without restarting or requiring UE4SS, a
 
 ## Uninstallation
 
-1. Delete `TekkenTranquility.asi` and the auto-generated `TekkenTranquility.ini` from your `Win64` (or `scripts` / `plugins`) folder.
+1. Delete `Tranquility.asi` and the auto-generated `Tranquility.ini` from your `Win64` (or `scripts` / `plugins`) folder.
 
 2. Only remove `dinput8.dll` (or your renamed ASI loader DLL) if you do not have any other ASI mods installed.
 
@@ -138,7 +138,7 @@ Place the following libraries in your project's include/library paths:
 
 5. Under **Configuration Properties -> General**, verify **Configuration Type** is **Dynamic Library (.dll)** and set **Target Extension** to `.asi`.
 
-6. Press `Ctrl + Shift + B` to build `TekkenTranquility.asi`.
+6. Press `Ctrl + Shift + B` to build `Tranquility.asi`.
 
 ## Other Tekken 8 ASI Mods
 
