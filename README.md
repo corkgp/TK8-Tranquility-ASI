@@ -1,6 +1,6 @@
 # Tekken 8 Tranquility (ASI)
 
-A standalone, client-side C++ `.asi` port of [Koenji's TK8-Tranquility](https://github.com/koenjicode/TK8-Tranquility) (UE4SS) for **Tekken 8** (loaded via Ultimate ASI Loader), expanded with an ImGui overlay menu, automatic localization-based character name resolution, and additional HUD/audio toggles.
+A standalone, client-side C++ `.asi` port of [Koenji's TK8-Tranquility](https://github.com/koenjicode/TK8-Tranquility) (UE4SS) for **Tekken 8** (loaded via Ultimate ASI Loader), expanded with an ImGui overlay menu, automatic localization-based character name resolution, in-game update checking, and additional HUD/audio toggles.
 
 [![Tekken 8 Tranquility Showcase](assets/preview.png)](https://www.youtube.com/watch?v=uQDGpmBM3-0)
 
@@ -38,7 +38,10 @@ All options can be toggled live in-game without restarting or requiring UE4SS, a
 
 * **Hide Player Names:** Replaces player names with character names on the Loading Screen, in Battle, and on the Post-Match Screen, and hides platform and ghost icons in Battle. Fighter names are pulled automatically from Tekken 8's live localization tables (with a manual **Rescan Character Names** button in the menu).
 
-* **Hide Player Ranks:** Hides player ranks on the Loading Screen and in Battle, along with Promotion/Demotion Chance text underneath ranks in Battle. *(Enabled by default)*
+* **Hide Player Ranks:** Hides player ranks on the Loading Screen and in Battle, along with Promotion/Demotion Chance text underneath ranks in Battle. Includes three additional sub-options *(all enabled by default)*:
+  * **Hide Rank on Main Menu:** Hides your rank badge on the Main Menu.
+  * **Hide Rank in Player Match:** Hides player rank badges on the Player Match lobby VS banner and Member List.
+  * **Hide Rank in Session List:** Hides host rank badges on the Player Match Session List browser.
 
 * **Hide Promotion/Demotion Chance (HUD):** Hides the Promotion/Demotion Chance text underneath ranks and its fiery red/blue rank animation in Battle while keeping the rank badge visible.
 
@@ -64,11 +67,13 @@ All options can be toggled live in-game without restarting or requiring UE4SS, a
 
 * **Hide Points Breakdown:** Hides the Rank Points and Base Points breakdown on the post-match screen. *(Enabled by default)*
 
-### In-Game Overlay & Notifications
+### In-Game Overlay, Notifications & Updates
 
-* Configure all options in real time via a Dear ImGui menu saved automatically to `Tranquility.ini` next to the `.asi`.
+* **Real-Time ImGui Menu:** Configure all options live via a Dear ImGui overlay saved automatically to `Tranquility.ini` next to the `.asi`.
 
-* Includes rebindable hotkeys, an optional startup confirmation badge, and an enable/disable status overlay with adjustable duration and corner or custom draggable positioning.
+* **Customizable Notifications & Shortcuts:** Includes rebindable hotkeys, an optional startup confirmation badge, and an enable/disable status overlay with adjustable duration and corner or custom draggable positioning.
+
+* **Built-In Update Checker:** Checks GitHub Releases on launch (or manually via **Check for Updates** in the **Updates** section), displays a changelog prompt when a newer version is available, and installs the updated `.asi` in place with optional `.old` backups (`Tranquility_vX.Y.Z.asi.old` and `Tranquility_vX.Y.Z.ini.old`) to apply on next game launch.
 
 ## Default Controls
 
@@ -85,18 +90,19 @@ All options can be toggled live in-game without restarting or requiring UE4SS, a
    ```
    <SteamLibrary>\steamapps\common\TEKKEN 8\Polaris\Binaries\Win64
    ```
-
    *(If `dinput8.dll` is already used by another mod, it can be renamed to `version.dll`, `winmm.dll`, `dsound.dll`, `dxgi.dll`, `d3d12.dll`, or `xinput1_4.dll`.)*
 
 2. Download the latest `Tranquility.asi` from the **Releases** page and place it in the same `Win64` folder (or a `scripts` / `plugins` subfolder supported by Ultimate ASI Loader).
 
 3. Launch **Tekken 8**. On first launch, follow the shortcut setup prompt and press your configured menu shortcut (default `L-Ctrl + F7`) to customize which ranked and player elements to hide.
 
-## Notes & Limitations
+## Notes
 
 * **Client-Side Only:** All UI and audio changes apply locally on your client only.
 
 * **Default Startup State:** The mod starts enabled on launch by default with ranked UI hiding pre-selected (**Hide Player Names** and **Hide Promotion/Demotion Chance (HUD)** are off by default). You can change this anytime via **Enable Mod on Launch** in the menu.
+
+* **Update Checker Network Requests:** When **Check for Updates on Launch** is enabled (default), Tranquility makes a single HTTPS GET request via Windows WinHTTP to `api.github.com` on startup to check for newer releases. You can disable automatic checks anytime under **Updates** in the overlay menu.
 
 * **Compatibility with Tekken 8 HUD Disabler:** If you use Tranquility alongside [**Tekken 8 HUD Disabler (ASI)**](https://github.com/corkgp/TK8-HUDDisabler-ASI), enabling Tranquility's **Hide Player Names** together with HUD Disabler's **Hide Character Name (Battle Only)** keeps online player names hidden without forcing character names back onto the Battle HUD.
 
@@ -110,7 +116,27 @@ All options can be toggled live in-game without restarting or requiring UE4SS, a
 
 ### Prerequisites
 
-* [**Visual Studio 2022 or newer**](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload (`v143` toolset, Windows 10/11 SDK, **C++17** or newer)
+* [**Visual Studio 2022 or newer**](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload (`v143` toolset, Windows 10/11 SDK, **C++17** or newer — includes standard Windows SDK import libraries such as `d3d12.lib`, `dxgi.lib`, and `winhttp.lib`, which are linked automatically via `#pragma comment(lib, ...)`)
+
+* [**Dumper-7**](https://github.com/Encryqed/Dumper-7) (to generate your own `CppSDK` headers for Tekken 8)
+
+### Required Third-Party Dependencies
+
+Place the following libraries in your project's include/library paths:
+
+1. [**MinHook**](https://github.com/TsudaKageyu/minhook) — API hooking (`MinHook.h` + compiled `.lib`)
+
+2. [**kiero**](https://github.com/Rebzzel/kiero) — DirectX 12 swapchain/command queue hooking (`kiero.h`, `kiero.cpp` with `KIERO_INCLUDE_D3D12` enabled)
+
+3. [**Dear ImGui**](https://github.com/ocornut/imgui) — Overlay UI (`imgui.h`, `imgui*.cpp`, `backends/imgui_impl_win32.*`, `backends/imgui_impl_dx12.*`)
+
+4. **Tekken 8 `CppSDK`** — Generate via Dumper-7 and place at `CppSDK/SDK/` (`Engine_classes.hpp`, `UMG_classes.hpp`, `Basic.cpp`, and `CoreUObject_functions.cpp` if required by your Dumper-7 build)
+
+## Building from Source
+
+### Prerequisites
+
+* [**Visual Studio 2022 or newer**](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload (`v143` toolset, Windows 10/11 SDK, **C++17** or newer — includes standard Windows SDK import libraries such as `d3d12.lib`, `dxgi.lib`, and `winhttp.lib`, which are linked automatically via `#pragma comment(lib, ...)`)
 
 * [**Dumper-7**](https://github.com/Encryqed/Dumper-7) (to generate your own `CppSDK` headers for Tekken 8)
 
@@ -132,7 +158,7 @@ Place the following libraries in your project's include/library paths:
 
 2. Add the include and library paths for `MinHook`, `kiero`, `Dear ImGui` (including its `backends/` folder so `imgui_impl_win32.h` and `imgui_impl_dx12.h` resolve directly), and `CppSDK` in **Project Properties -> C/C++ -> General -> Additional Include Directories** and **Linker -> General -> Additional Library Directories**.
 
-3. Under **C/C++ -> Language**, set **C++ Language Standard** to **ISO C++17 Standard (`/std:c++17`)** (or newer).
+3. Under **C/C++ -> Language**, set **C++ Language Standard** to **ISO C++20 Standard (`/std:c++20`)** (or newer).
 
 4. Set the build configuration to **Release** and platform to **x64**.
 
