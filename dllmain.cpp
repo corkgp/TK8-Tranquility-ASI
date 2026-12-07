@@ -2,6 +2,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <shellapi.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <array>
@@ -31,10 +32,17 @@
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "winhttp.lib")
 
 // ------------------------- Mod Metadata -------------------------
 
 static constexpr const char* kModName = "Tranquility";
+static constexpr const char* kModVersion = "1.1.0"; // Update this for each release
+static constexpr bool kIsTestBuild = false;         // Set to true for internal test builds, false for public release
+static constexpr const char* kDefaultUpdateApiUrl = "https://api.github.com/repos/corkgp/TK8-Tranquility-ASI/releases/latest";
+static constexpr const char* kDefaultReleasePageUrl = "https://github.com/corkgp/TK8-Tranquility-ASI/releases/latest";
+static constexpr const char* kReleaseAssetName = "Tranquility.asi";
+static constexpr const char* kBackupPrefix = "Tranquility";
 static constexpr double kDefaultPanelPosX = 625.0;
 static constexpr double kDefaultPanelPosY = 362.0;
 static constexpr int kDefaultPanelOffset = 285;
@@ -111,6 +119,9 @@ struct TranquilityConfig {
     int targetPlayer = 3;
     bool hidePlayerRanks = true;
     int targetRanks = 3;
+    bool hideMainMenuRank = true;
+    bool hidePlayerMatchRank = true;
+    bool hideSessionListRank = true;
     bool hideRankChanceHud = false;
     int targetRankChanceHud = 3;
     bool hidePlayerPanels = true;
@@ -141,10 +152,17 @@ struct TranquilityConfig {
     int statusToastAnchor = static_cast<int>(StatusToastAnchor::SameAsStartupBadge);
     int statusToastCustomX = -1;
     int statusToastCustomY = -1;
+
+    // In-game update checker
+    bool checkForUpdatesOnLaunch = true;
+    bool keepOldBackups = true;
+    std::string customUpdateUrl; // Optional [Updates] UpdateUrl= override for local testing
 };
 
 static HMODULE g_hModule = nullptr;
 static std::string g_iniPath;
+static std::wstring g_modulePathW;
+static std::wstring g_iniPathW;
 static std::mutex g_cfgMutex;
 static TranquilityConfig g_cfg;
 static TranquilityConfig g_appliedCfg;
@@ -241,7 +259,10 @@ enum HideFastFlags : uint32_t {
     HF_RankChanceL = 1u << 14,
     HF_RankChanceR = 1u << 15,
     HF_RankPromotions = 1u << 16,
-    HF_ProgressBar = 1u << 17
+    HF_ProgressBar = 1u << 17,
+    HF_MainMenuRank = 1u << 18,
+    HF_PlayerMatchRank = 1u << 19,
+    HF_SessionListRank = 1u << 20
 };
 
 static std::atomic<uint32_t> g_hideFlagsFast{ HF_None };
@@ -256,6 +277,9 @@ static void SyncHideFlagsFast(const TranquilityConfig& cfg, bool enabled) {
         if (cfg.hideTekkenPower && (cfg.targetPower == 2 || cfg.targetPower == 3))   flags |= HF_PowerR;
         if (cfg.hidePlayerRanks && (cfg.targetRanks == 1 || cfg.targetRanks == 3))   flags |= HF_RanksL;
         if (cfg.hidePlayerRanks && (cfg.targetRanks == 2 || cfg.targetRanks == 3))   flags |= HF_RanksR;
+        if (cfg.hidePlayerRanks && cfg.hideMainMenuRank)                             flags |= HF_MainMenuRank;
+        if (cfg.hidePlayerRanks && cfg.hidePlayerMatchRank)                          flags |= HF_PlayerMatchRank;
+        if (cfg.hidePlayerRanks && cfg.hideSessionListRank)                          flags |= HF_SessionListRank;
         if (cfg.hideRankChanceHud && (cfg.targetRankChanceHud == 1 || cfg.targetRankChanceHud == 3)) flags |= HF_RankChanceL;
         if (cfg.hideRankChanceHud && (cfg.targetRankChanceHud == 2 || cfg.targetRankChanceHud == 3)) flags |= HF_RankChanceR;
         if (cfg.hidePlayerPanels && (cfg.targetPanel == 1 || cfg.targetPanel == 3))  flags |= HF_PanelL;
@@ -288,6 +312,8 @@ static int g_toastSlotCorner = -1;
 
 static HANDLE g_setupSlotHandle = nullptr;
 static int g_setupSlotIndex = -1;
+static HANDLE g_updateSlotHandle = nullptr;
+static int g_updateSlotIndex = -1;
 static HANDLE g_rebindLockHandle = nullptr;
 
 static bool g_wasMenuOpen = false;
@@ -413,6 +439,39 @@ static int AcquireSetupSlot() {
         }
     }
     g_setupSlotIndex = 0;
+    return 0;
+}
+
+static void ReleaseUpdateSlot() {
+    if (g_updateSlotHandle) {
+        CloseHandle(g_updateSlotHandle);
+        g_updateSlotHandle = nullptr;
+    }
+    g_updateSlotIndex = -1;
+}
+
+static int AcquireUpdateSlot() {
+    if (g_updateSlotHandle && g_updateSlotIndex >= 0) {
+        return g_updateSlotIndex;
+    }
+    const DWORD pid = GetCurrentProcessId();
+    for (int slot = 0; slot < 16; ++slot) {
+        wchar_t evName[128]{};
+        std::swprintf(evName, sizeof(evName) / sizeof(evName[0]),
+            L"Local\\TK8_ASI_UpdateSlot_%lu_%d", pid, slot);
+
+        SetLastError(0);
+        HANDLE h = CreateEventW(nullptr, TRUE, FALSE, evName);
+        if (h) {
+            if (GetLastError() != ERROR_ALREADY_EXISTS) {
+                g_updateSlotHandle = h;
+                g_updateSlotIndex = slot;
+                return slot;
+            }
+            CloseHandle(h);
+        }
+    }
+    g_updateSlotIndex = 0;
     return 0;
 }
 
@@ -547,6 +606,17 @@ static std::string LookupCharacterTextId(const std::string& code) {
 }
 
 static void InitIniPath(HMODULE mod) {
+    wchar_t wpath[MAX_PATH]{};
+    GetModuleFileNameW(mod, wpath, MAX_PATH);
+    g_modulePathW = wpath;
+    std::wstring wbase(wpath);
+    const size_t wdot = wbase.find_last_of(L'.');
+    const size_t wslash = wbase.find_last_of(L"\\/");
+    if (wdot != std::wstring::npos && (wslash == std::wstring::npos || wdot > wslash)) {
+        wbase.resize(wdot);
+    }
+    g_iniPathW = wbase + L".ini";
+
     char path[MAX_PATH]{};
     GetModuleFileNameA(mod, path, MAX_PATH);
     std::string base(path);
@@ -590,6 +660,9 @@ static void LoadConfig() {
     g_cfg.targetPlayer = GetPrivateProfileIntA("Settings", "TargetPlayer", 3, p);
     g_cfg.hidePlayerRanks = GetPrivateProfileIntA("Settings", "HidePlayerRanks", 1, p) != 0;
     g_cfg.targetRanks = GetPrivateProfileIntA("Settings", "TargetRanks", 3, p);
+    g_cfg.hideMainMenuRank = GetPrivateProfileIntA("Settings", "HideMainMenuRank", 1, p) != 0;
+    g_cfg.hidePlayerMatchRank = GetPrivateProfileIntA("Settings", "HidePlayerMatchRank", 1, p) != 0;
+    g_cfg.hideSessionListRank = GetPrivateProfileIntA("Settings", "HideSessionListRank", 1, p) != 0;
     g_cfg.hideRankChanceHud = GetPrivateProfileIntA("Settings", "HideRankChanceHud", 0, p) != 0;
     g_cfg.targetRankChanceHud = GetPrivateProfileIntA("Settings", "TargetRankChanceHud", 3, p);
     g_cfg.hidePlayerPanels = GetPrivateProfileIntA("Settings", "HidePlayerPanels", 1, p) != 0;
@@ -618,6 +691,12 @@ static void LoadConfig() {
     g_cfg.statusToastAnchor = GetPrivateProfileIntA("Settings", "StatusToastAnchor", static_cast<int>(StatusToastAnchor::SameAsStartupBadge), p);
     g_cfg.statusToastCustomX = GetPrivateProfileIntA("Settings", "StatusToastPosX", -1, p);
     g_cfg.statusToastCustomY = GetPrivateProfileIntA("Settings", "StatusToastPosY", -1, p);
+
+    g_cfg.checkForUpdatesOnLaunch = GetPrivateProfileIntA("Settings", "CheckForUpdatesOnLaunch", 1, p) != 0;
+    g_cfg.keepOldBackups = GetPrivateProfileIntA("Settings", "KeepOldBackups", 1, p) != 0;
+    char customUrlBuf[512]{};
+    GetPrivateProfileStringA("Updates", "UpdateUrl", "", customUrlBuf, sizeof(customUrlBuf), p);
+    g_cfg.customUpdateUrl = TrimString(customUrlBuf);
 
     if (g_cfg.targetPlayer < 1 || g_cfg.targetPlayer > 3) g_cfg.targetPlayer = 3;
     if (g_cfg.targetRanks < 1 || g_cfg.targetRanks > 3) g_cfg.targetRanks = 3;
@@ -670,6 +749,9 @@ static void WriteConfigToDisk(const TranquilityConfig& snap) {
     WritePrivateProfileStringA("Settings", "HidePlayerRanks", snap.hidePlayerRanks ? "1" : "0", p);
     std::snprintf(buf, sizeof(buf), "%d", snap.targetRanks);
     WritePrivateProfileStringA("Settings", "TargetRanks", buf, p);
+    WritePrivateProfileStringA("Settings", "HideMainMenuRank", snap.hideMainMenuRank ? "1" : "0", p);
+    WritePrivateProfileStringA("Settings", "HidePlayerMatchRank", snap.hidePlayerMatchRank ? "1" : "0", p);
+    WritePrivateProfileStringA("Settings", "HideSessionListRank", snap.hideSessionListRank ? "1" : "0", p);
     WritePrivateProfileStringA("Settings", "HideRankChanceHud", snap.hideRankChanceHud ? "1" : "0", p);
     std::snprintf(buf, sizeof(buf), "%d", snap.targetRankChanceHud);
     WritePrivateProfileStringA("Settings", "TargetRankChanceHud", buf, p);
@@ -712,6 +794,9 @@ static void WriteConfigToDisk(const TranquilityConfig& snap) {
     WritePrivateProfileStringA("Settings", "StatusToastPosX", buf, p);
     std::snprintf(buf, sizeof(buf), "%d", snap.statusToastCustomY);
     WritePrivateProfileStringA("Settings", "StatusToastPosY", buf, p);
+
+    WritePrivateProfileStringA("Settings", "CheckForUpdatesOnLaunch", snap.checkForUpdatesOnLaunch ? "1" : "0", p);
+    WritePrivateProfileStringA("Settings", "KeepOldBackups", snap.keepOldBackups ? "1" : "0", p);
 }
 
 static DWORD WINAPI ConfigWriterThread(LPVOID) {
@@ -757,6 +842,690 @@ static void FlushPendingConfigSync() {
     WriteConfigToDisk(snap);
 }
 
+// ------------------------- In-Game GitHub Releases Update Checker -------------------------
+
+enum class UpdateState : int {
+    Idle = 0,
+    Checking = 1,
+    UpToDate = 2,
+    Available = 3,
+    Downloading = 4,
+    Installed = 5,
+    Error = 6
+};
+
+struct UpdateInfo {
+    UpdateState state = UpdateState::Idle;
+    std::string latestVersion;
+    std::string changelog;
+    std::string downloadUrl;
+    std::string releasePageUrl;
+    std::string statusMessage;
+    std::string backupAsiName;
+    std::string backupIniName;
+    uint64_t bytesDownloaded = 0;
+    uint64_t totalBytes = 0;
+};
+
+static std::mutex g_updateMutex;
+static UpdateInfo g_updateInfo;
+static std::atomic<bool> g_updatePopupOpen{ false };
+static std::atomic<bool> g_updateWorkerRunning{ false };
+
+static std::wstring Utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), out.data(), needed);
+    return out;
+}
+
+static std::wstring GetParentDirW(const std::wstring& fullPath) {
+    const size_t slash = fullPath.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return L"";
+    return fullPath.substr(0, slash + 1);
+}
+
+static std::string NormalizeVersionTag(const std::string& raw) {
+    std::string s = TrimString(raw);
+    if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) {
+        s.erase(s.begin());
+    }
+    return s;
+}
+
+static bool ParseSemVer(const std::string& raw, int outParts[3]) {
+    outParts[0] = outParts[1] = outParts[2] = 0;
+    const std::string s = NormalizeVersionTag(raw);
+    if (s.empty()) return false;
+
+    int part = 0;
+    bool hasDigits = false;
+    for (size_t i = 0; i < s.size() && part < 3; ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (std::isdigit(c)) {
+            outParts[part] = outParts[part] * 10 + (c - '0');
+            hasDigits = true;
+        }
+        else if (c == '.') {
+            ++part;
+        }
+        else {
+            break; // Ignore prerelease/build suffix such as -beta
+        }
+    }
+    return hasDigits;
+}
+
+static bool IsRemoteVersionNewer(const std::string& remoteVer, const std::string& localVer) {
+    int r[3]{}, l[3]{};
+    if (!ParseSemVer(remoteVer, r) || !ParseSemVer(localVer, l)) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (r[i] != l[i]) return r[i] > l[i];
+    }
+    return false;
+}
+
+static bool ExtractJsonStringAt(const std::string& json, size_t startPos, std::string& outVal, size_t* outEndPos = nullptr) {
+    if (startPos >= json.size() || json[startPos] != '"') return false;
+    std::string res;
+    size_t i = startPos + 1;
+    while (i < json.size()) {
+        const char c = json[i++];
+        if (c == '"') {
+            outVal = std::move(res);
+            if (outEndPos) *outEndPos = i;
+            return true;
+        }
+        if (c == '\\' && i < json.size()) {
+            const char esc = json[i++];
+            switch (esc) {
+            case '"':  res.push_back('"'); break;
+            case '\\': res.push_back('\\'); break;
+            case '/':  res.push_back('/'); break;
+            case 'b':  res.push_back('\b'); break;
+            case 'f':  res.push_back('\f'); break;
+            case 'n':  res.push_back('\n'); break;
+            case 'r':  break; // Normalize CRLF to LF for ImGui display
+            case 't':  res.push_back('\t'); break;
+            case 'u':
+                if (i + 4 <= json.size()) {
+                    unsigned int code = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        const char hc = json[i + k];
+                        code <<= 4;
+                        if (hc >= '0' && hc <= '9') code |= static_cast<unsigned int>(hc - '0');
+                        else if (hc >= 'a' && hc <= 'f') code |= static_cast<unsigned int>(10 + hc - 'a');
+                        else if (hc >= 'A' && hc <= 'F') code |= static_cast<unsigned int>(10 + hc - 'A');
+                    }
+                    i += 4;
+                    if (code < 0x80) res.push_back(static_cast<char>(code));
+                    else if (code < 0x800) {
+                        res.push_back(static_cast<char>(0xC0 | (code >> 6)));
+                        res.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                    }
+                    else {
+                        res.push_back(static_cast<char>(0xE0 | (code >> 12)));
+                        res.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+                        res.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                    }
+                }
+                break;
+            default:
+                res.push_back(esc);
+                break;
+            }
+        }
+        else {
+            res.push_back(c);
+        }
+    }
+    return false;
+}
+
+static bool ExtractJsonFieldString(const std::string& json, const char* key, size_t searchFrom, std::string& outVal, size_t* outNextPos = nullptr) {
+    const std::string pattern = std::string("\"") + key + "\"";
+    size_t pos = searchFrom;
+    while ((pos = json.find(pattern, pos)) != std::string::npos) {
+        size_t p = pos + pattern.size();
+        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+        if (p < json.size() && json[p] == ':') {
+            ++p;
+            while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+            if (p < json.size() && json[p] == '"') {
+                return ExtractJsonStringAt(json, p, outVal, outNextPos);
+            }
+        }
+        pos += pattern.size();
+    }
+    return false;
+}
+
+static void SanitizeChangelogText(std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (c == '\\' && (i + 1) < text.size()) {
+            const char next = text[++i];
+            switch (next) {
+            case 'n':
+                out.push_back('\n');
+                break;
+            case 'r':
+                // Strip CR escape so CRLF (\r\n) becomes a single clean LF (\n)
+                break;
+            case 't':
+                out.push_back('\t');
+                break;
+            case '\\':
+                out.push_back('\\');
+                break;
+            case '"':
+                out.push_back('"');
+                break;
+            case '/':
+                out.push_back('/');
+                break;
+            default:
+                out.push_back('\\');
+                out.push_back(next);
+                break;
+            }
+        }
+        else if (c != '\r') {
+            out.push_back(c);
+        }
+    }
+
+    text.swap(out);
+}
+
+static std::string ExtractReleaseAssetDownloadUrl(const std::string& json) {
+    const size_t assetsPos = json.find("\"assets\"");
+    if (assetsPos == std::string::npos) return {};
+
+    const std::string wantedLower = ToLowerAscii(kReleaseAssetName);
+    std::string fallbackAsiUrl;
+    size_t cursor = assetsPos;
+
+    while (cursor < json.size()) {
+        std::string assetName;
+        size_t afterName = 0;
+        if (!ExtractJsonFieldString(json, "name", cursor, assetName, &afterName)) break;
+
+        std::string dlUrl;
+        size_t afterUrl = 0;
+        if (!ExtractJsonFieldString(json, "browser_download_url", afterName, dlUrl, &afterUrl)) break;
+
+        const std::string nameLower = ToLowerAscii(assetName);
+        if (nameLower == wantedLower) {
+            return dlUrl;
+        }
+        if (fallbackAsiUrl.empty() && nameLower.size() >= 4 &&
+            nameLower.compare(nameLower.size() - 4, 4, ".asi") == 0) {
+            fallbackAsiUrl = dlUrl;
+        }
+        cursor = afterUrl;
+    }
+    return fallbackAsiUrl;
+}
+
+// Supports both https:// (GitHub Releases) and plain http:// (local PowerShell mock server)
+static bool WinHttpRequestToMemoryOrFile(
+    const std::string& urlUtf8,
+    std::string* outBody,
+    const std::wstring* outFilePath,
+    bool trackDownloadProgress,
+    DWORD* outHttpStatus,
+    std::string& outError
+) {
+    if (outHttpStatus) *outHttpStatus = 0;
+    const std::wstring urlW = Utf8ToWide(urlUtf8);
+    if (urlW.empty()) {
+        outError = "Invalid URL.";
+        return false;
+    }
+
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t hostBuf[256]{};
+    wchar_t pathBuf[2048]{};
+    uc.lpszHostName = hostBuf;
+    uc.dwHostNameLength = static_cast<DWORD>(sizeof(hostBuf) / sizeof(hostBuf[0]));
+    uc.lpszUrlPath = pathBuf;
+    uc.dwUrlPathLength = static_cast<DWORD>(sizeof(pathBuf) / sizeof(pathBuf[0]));
+
+    if (!WinHttpCrackUrl(urlW.c_str(), static_cast<DWORD>(urlW.size()), 0, &uc)) {
+        outError = "Failed to parse update URL.";
+        return false;
+    }
+
+    const bool isHttps = (uc.nScheme == INTERNET_SCHEME_HTTPS);
+    const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+    std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
+    if (path.empty()) path = L"/";
+
+    HINTERNET hSession = WinHttpOpen(
+        L"TK8-Tranquility-ASI/1.1",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0
+    );
+    if (!hSession) {
+        outError = "WinHTTP session failed.";
+        return false;
+    }
+
+    WinHttpSetTimeouts(hSession, 6000, 8000, 10000, 20000);
+    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
+    bool ok = false;
+    HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
+    if (hConnect) {
+        const DWORD reqFlags = isHttps ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET hRequest = WinHttpOpenRequest(
+            hConnect,
+            L"GET",
+            path.c_str(),
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            reqFlags
+        );
+        if (hRequest) {
+            const wchar_t* headers = outFilePath
+                ? L"Accept: application/octet-stream\r\n"
+                : L"Accept: application/vnd.github+json\r\n";
+
+            if (WinHttpSendRequest(hRequest, headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(hRequest, nullptr)) {
+                DWORD statusCode = 0;
+                DWORD statusSize = sizeof(statusCode);
+                WinHttpQueryHeaders(
+                    hRequest,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    WINHTTP_HEADER_NAME_BY_INDEX,
+                    &statusCode,
+                    &statusSize,
+                    WINHTTP_NO_HEADER_INDEX
+                );
+                if (outHttpStatus) *outHttpStatus = statusCode;
+
+                if (statusCode == 200) {
+                    wchar_t lenBuf[64]{};
+                    DWORD lenBufBytes = sizeof(lenBuf);
+                    uint64_t contentLen = 0;
+                    if (WinHttpQueryHeaders(
+                        hRequest,
+                        WINHTTP_QUERY_CONTENT_LENGTH,
+                        WINHTTP_HEADER_NAME_BY_INDEX,
+                        lenBuf,
+                        &lenBufBytes,
+                        WINHTTP_NO_HEADER_INDEX
+                    )) {
+                        contentLen = std::wcstoull(lenBuf, nullptr, 10);
+                    }
+                    if (trackDownloadProgress) {
+                        std::lock_guard<std::mutex> lock(g_updateMutex);
+                        g_updateInfo.bytesDownloaded = 0;
+                        g_updateInfo.totalBytes = contentLen;
+                    }
+
+                    HANDLE hFile = INVALID_HANDLE_VALUE;
+                    if (outFilePath) {
+                        hFile = CreateFileW(
+                            outFilePath->c_str(),
+                            GENERIC_WRITE,
+                            0,
+                            nullptr,
+                            CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL,
+                            nullptr
+                        );
+                    }
+
+                    if (!outFilePath || hFile != INVALID_HANDLE_VALUE) {
+                        bool readOk = true;
+                        uint64_t totalRead = 0;
+                        std::vector<char> chunk(16384);
+
+                        for (;;) {
+                            DWORD avail = 0;
+                            if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
+                                readOk = false;
+                                break;
+                            }
+                            if (avail == 0) break;
+
+                            DWORD toRead = (avail > chunk.size()) ? static_cast<DWORD>(chunk.size()) : avail;
+                            DWORD didRead = 0;
+                            if (!WinHttpReadData(hRequest, chunk.data(), toRead, &didRead)) {
+                                readOk = false;
+                                break;
+                            }
+                            if (didRead == 0) break;
+
+                            totalRead += didRead;
+                            if (outBody) {
+                                if (totalRead > 2u * 1024u * 1024u) {
+                                    readOk = false;
+                                    outError = "Release response too large.";
+                                    break;
+                                }
+                                outBody->append(chunk.data(), didRead);
+                            }
+                            if (hFile != INVALID_HANDLE_VALUE) {
+                                DWORD written = 0;
+                                if (!WriteFile(hFile, chunk.data(), didRead, &written, nullptr) || written != didRead) {
+                                    readOk = false;
+                                    outError = "Failed writing temporary update file.";
+                                    break;
+                                }
+                            }
+                            if (trackDownloadProgress) {
+                                std::lock_guard<std::mutex> lock(g_updateMutex);
+                                g_updateInfo.bytesDownloaded = totalRead;
+                            }
+                        }
+
+                        if (hFile != INVALID_HANDLE_VALUE) {
+                            CloseHandle(hFile);
+                        }
+                        if (readOk && totalRead > 0) {
+                            ok = true;
+                        }
+                        else if (outError.empty()) {
+                            outError = "Download interrupted or empty response.";
+                        }
+                    }
+                    else {
+                        outError = "Could not create temporary update file.";
+                    }
+                }
+                else {
+                    char msg[64]{};
+                    std::snprintf(msg, sizeof(msg), "Server returned HTTP %lu.", statusCode);
+                    outError = msg;
+                }
+            }
+            else {
+                outError = "Unable to reach update server.";
+            }
+            WinHttpCloseHandle(hRequest);
+        }
+        else {
+            outError = "Failed to create HTTP request.";
+        }
+        WinHttpCloseHandle(hConnect);
+    }
+    else {
+        outError = "Failed to connect to update server.";
+    }
+
+    WinHttpCloseHandle(hSession);
+    return ok;
+}
+
+static void CleanupStaleUpdateFilesOnLaunch() {
+    if (g_modulePathW.empty()) return;
+
+    // Always clean leftover staging/non-backup temporary files from prior updates
+    DeleteFileW((g_modulePathW + L".tmp").c_str());
+    DeleteFileW((g_modulePathW + L".old_tmp").c_str());
+
+    bool keepBackups = true;
+    {
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        keepBackups = g_cfg.keepOldBackups;
+    }
+    if (keepBackups) return;
+
+    // When Keep Old Version Backups (.old) is disabled, remove old Tranquility_v*.old backups on next launch
+    const std::wstring dir = GetParentDirW(g_modulePathW);
+    const std::wstring prefixW = Utf8ToWide(kBackupPrefix);
+    const std::wstring patterns[2] = {
+        dir + prefixW + L"_v*.asi.old",
+        dir + prefixW + L"_v*.ini.old"
+    };
+    for (const auto& pat : patterns) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE hFind = FindFirstFileW(pat.c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    DeleteFileW((dir + fd.cFileName).c_str());
+                }
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+        }
+    }
+}
+
+static DWORD WINAPI UpdateCheckThread(LPVOID param) {
+    const bool isManual = (param != nullptr);
+
+    std::string targetUrl;
+    {
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        targetUrl = !g_cfg.customUpdateUrl.empty() ? g_cfg.customUpdateUrl : kDefaultUpdateApiUrl;
+    }
+
+    std::string body;
+    DWORD httpStatus = 0;
+    std::string err;
+    const bool ok = WinHttpRequestToMemoryOrFile(targetUrl, &body, nullptr, false, &httpStatus, err);
+
+    if (!ok) {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        if (isManual) {
+            g_updateInfo.state = UpdateState::Error;
+            g_updateInfo.statusMessage = err;
+        }
+        else {
+            g_updateInfo.state = UpdateState::Idle;
+            g_updateInfo.statusMessage.clear();
+        }
+        g_updateWorkerRunning.store(false, std::memory_order_release);
+        return 0;
+    }
+
+    std::string tagName;
+    if (!ExtractJsonFieldString(body, "tag_name", 0, tagName) || tagName.empty()) {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        if (isManual) {
+            g_updateInfo.state = UpdateState::Error;
+            g_updateInfo.statusMessage = "Invalid release metadata (missing tag_name).";
+        }
+        else {
+            g_updateInfo.state = UpdateState::Idle;
+        }
+        g_updateWorkerRunning.store(false, std::memory_order_release);
+        return 0;
+    }
+
+    std::string changelog;
+    ExtractJsonFieldString(body, "body", 0, changelog);
+    SanitizeChangelogText(changelog);
+    if (changelog.empty()) changelog = "No changelog provided for this release.";
+
+    std::string htmlUrl;
+    if (!ExtractJsonFieldString(body, "html_url", 0, htmlUrl) || htmlUrl.empty()) {
+        htmlUrl = kDefaultReleasePageUrl;
+    }
+
+    const std::string assetUrl = ExtractReleaseAssetDownloadUrl(body);
+    const std::string cleanRemote = NormalizeVersionTag(tagName);
+
+    if (IsRemoteVersionNewer(cleanRemote, kModVersion)) {
+        {
+            std::lock_guard<std::mutex> lock(g_updateMutex);
+            g_updateInfo.state = UpdateState::Available;
+            g_updateInfo.latestVersion = cleanRemote;
+            g_updateInfo.changelog = changelog;
+            g_updateInfo.downloadUrl = assetUrl;
+            g_updateInfo.releasePageUrl = htmlUrl;
+            g_updateInfo.statusMessage = "Update available: v" + cleanRemote;
+            g_updateInfo.bytesDownloaded = 0;
+            g_updateInfo.totalBytes = 0;
+        }
+        g_updatePopupOpen.store(true, std::memory_order_release);
+    }
+    else {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        g_updateInfo.state = UpdateState::UpToDate;
+        g_updateInfo.latestVersion = cleanRemote;
+        g_updateInfo.statusMessage = "Up to date (v" + std::string(kModVersion) + ")";
+    }
+
+    g_updateWorkerRunning.store(false, std::memory_order_release);
+    return 0;
+}
+
+static bool VerifyDownloadedBinaryHeader(const std::wstring& tmpPath, std::string& outError) {
+    HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        outError = "Could not open downloaded file for verification.";
+        return false;
+    }
+
+    LARGE_INTEGER fileSize{};
+    const bool gotSize = GetFileSizeEx(h, &fileSize) != 0;
+    unsigned char hdr[2]{};
+    DWORD bytesRead = 0;
+    const bool readOk = ReadFile(h, hdr, 2, &bytesRead, nullptr) != 0;
+    CloseHandle(h);
+
+    const LONGLONG minBytes = kIsTestBuild ? 2 : 4096;
+    if (!gotSize || fileSize.QuadPart < minBytes || !readOk || bytesRead < 2 || hdr[0] != 'M' || hdr[1] != 'Z') {
+        outError = "Downloaded file failed PE (MZ) verification.";
+        return false;
+    }
+    return true;
+}
+
+static DWORD WINAPI UpdateDownloadThread(LPVOID) {
+    std::string dlUrl;
+    std::string targetVer;
+    {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        dlUrl = g_updateInfo.downloadUrl;
+        targetVer = g_updateInfo.latestVersion;
+        g_updateInfo.state = UpdateState::Downloading;
+        g_updateInfo.statusMessage = "Downloading v" + targetVer + "...";
+        g_updateInfo.bytesDownloaded = 0;
+        g_updateInfo.totalBytes = 0;
+    }
+
+    if (dlUrl.empty() || g_modulePathW.empty()) {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        g_updateInfo.state = UpdateState::Error;
+        g_updateInfo.statusMessage = "Release asset download URL not found.";
+        g_updateWorkerRunning.store(false, std::memory_order_release);
+        return 0;
+    }
+
+    const std::wstring tmpPath = g_modulePathW + L".tmp";
+    DWORD httpStatus = 0;
+    std::string err;
+    if (!WinHttpRequestToMemoryOrFile(dlUrl, nullptr, &tmpPath, true, &httpStatus, err)) {
+        DeleteFileW(tmpPath.c_str());
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        g_updateInfo.state = UpdateState::Error;
+        g_updateInfo.statusMessage = err;
+        g_updateWorkerRunning.store(false, std::memory_order_release);
+        return 0;
+    }
+
+    if (!VerifyDownloadedBinaryHeader(tmpPath, err)) {
+        DeleteFileW(tmpPath.c_str());
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        g_updateInfo.state = UpdateState::Error;
+        g_updateInfo.statusMessage = err;
+        g_updateWorkerRunning.store(false, std::memory_order_release);
+        return 0;
+    }
+
+    bool keepBackups = true;
+    {
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        keepBackups = g_cfg.keepOldBackups;
+    }
+
+    // Flush any queued .ini changes before backing up the config file
+    FlushPendingConfigSync();
+
+    const std::wstring dir = GetParentDirW(g_modulePathW);
+    const std::string verTag = NormalizeVersionTag(kModVersion);
+    const std::string backupAsiUtf8 = std::string(kBackupPrefix) + "_v" + verTag + ".asi.old";
+    const std::string backupIniUtf8 = std::string(kBackupPrefix) + "_v" + verTag + ".ini.old";
+
+    const std::wstring backupAsiPath = keepBackups
+        ? (dir + Utf8ToWide(backupAsiUtf8))
+        : (g_modulePathW + L".old_tmp");
+
+    bool iniBackedUp = false;
+    if (keepBackups && !g_iniPathW.empty()) {
+        const std::wstring backupIniPath = dir + Utf8ToWide(backupIniUtf8);
+        iniBackedUp = (CopyFileW(g_iniPathW.c_str(), backupIniPath.c_str(), FALSE) != 0);
+    }
+
+    // Windows allows renaming a loaded DLL on the same volume while keeping the current image active in memory
+    if (!MoveFileExW(g_modulePathW.c_str(), backupAsiPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmpPath.c_str());
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        g_updateInfo.state = UpdateState::Error;
+        g_updateInfo.statusMessage = "Failed to rename active .asi (check folder permissions).";
+        g_updateWorkerRunning.store(false, std::memory_order_release);
+        return 0;
+    }
+
+    if (!MoveFileExW(tmpPath.c_str(), g_modulePathW.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        // Roll back the original file if promoting the new .tmp fails
+        MoveFileExW(backupAsiPath.c_str(), g_modulePathW.c_str(), MOVEFILE_REPLACE_EXISTING);
+        DeleteFileW(tmpPath.c_str());
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        g_updateInfo.state = UpdateState::Error;
+        g_updateInfo.statusMessage = "Failed to install downloaded .asi; original restored.";
+        g_updateWorkerRunning.store(false, std::memory_order_release);
+        return 0;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        g_updateInfo.state = UpdateState::Installed;
+        g_updateInfo.statusMessage = "Update installed (v" + targetVer + "). Restart Tekken 8 to apply.";
+        g_updateInfo.backupAsiName = keepBackups ? backupAsiUtf8 : "";
+        g_updateInfo.backupIniName = (keepBackups && iniBackedUp) ? backupIniUtf8 : "";
+    }
+
+    g_updateWorkerRunning.store(false, std::memory_order_release);
+    return 0;
+}
+
+static void StartUpdateCheckAsync(bool isManual) {
+    if (g_updateWorkerRunning.exchange(true, std::memory_order_acq_rel)) return;
+    {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        g_updateInfo.state = UpdateState::Checking;
+        g_updateInfo.statusMessage = "Checking for updates...";
+    }
+    HANDLE h = CreateThread(nullptr, 0, UpdateCheckThread, isManual ? reinterpret_cast<LPVOID>(1) : nullptr, 0, nullptr);
+    if (h) CloseHandle(h);
+    else g_updateWorkerRunning.store(false, std::memory_order_release);
+}
+
+static void StartUpdateDownloadAsync() {
+    if (g_updateWorkerRunning.exchange(true, std::memory_order_acq_rel)) return;
+    HANDLE h = CreateThread(nullptr, 0, UpdateDownloadThread, nullptr, 0, nullptr);
+    if (h) CloseHandle(h);
+    else g_updateWorkerRunning.store(false, std::memory_order_release);
+}
+
 // ------------------------- Patch-Resistant UE5 Runtime Resolver -------------------------
 
 template <typename T>
@@ -800,6 +1569,11 @@ static SDK::UObject* g_kismetTextLibCDO = nullptr;
 
 static SDK::UFunction* g_getVisibilityFunc = nullptr;
 static SDK::UFunction* g_setVisibilityFunc = nullptr;
+static SDK::UFunction* g_setBrushFromTextureFunc = nullptr;
+static SDK::UFunction* g_setBrushResourceObjectFunc = nullptr;
+static SDK::UFunction* g_setBrushFunc = nullptr;
+static SDK::UFunction* g_setBrushFromSoftTextureFunc = nullptr;
+static SDK::UFunction* g_setTexParamFunc = nullptr;
 static SDK::UFunction* g_setRenderOpacityFunc = nullptr;
 static SDK::UFunction* g_stopAnimationFunc = nullptr;
 static SDK::UFunction* g_playAnimationFunc = nullptr;
@@ -831,6 +1605,10 @@ static SDK::UClass* g_battleResultRankClass = nullptr;
 static SDK::UClass* g_battleResultClass = nullptr;
 static SDK::UClass* g_appearStageClass = nullptr;
 static SDK::UClass* g_dialogClass = nullptr;
+static SDK::UClass* g_mainMenuClass = nullptr;
+static SDK::UClass* g_playerMatchRoomClass = nullptr;
+static SDK::UClass* g_playerMatchListClass = nullptr;
+static SDK::UClass* g_sessionListClass = nullptr;
 static SDK::UFunction* g_dialogIsPlayAnimInFunc = nullptr;
 static SDK::UFunction* g_dialogInvokeDecideFunc = nullptr;
 static SDK::UFunction* g_resultNewSetPlayerNameFunc = nullptr;
@@ -866,6 +1644,13 @@ static std::atomic<uint32_t> g_setRankNoticeNameIdx{ 0 };
 static std::atomic<uint32_t> g_resultNewSetMenuSideNameIdx{ 0 };
 static std::atomic<uint32_t> g_resultNewSetFighterIconNameIdx{ 0 };
 static std::atomic<uint32_t> g_resultNewSetIsGhostNameIdx{ 0 };
+static std::atomic<uint32_t> g_mainMenuInitPlayerInfoNameIdx{ 0 };
+static std::atomic<uint32_t> g_pmAddPlayerNameIdx{ 0 };
+static std::atomic<uint32_t> g_pmMoveGroupNameIdx{ 0 };
+static std::atomic<uint32_t> g_pmSetBattleGroupNameIdx{ 0 };
+static std::atomic<uint32_t> g_pmListShowNameIdx{ 0 };
+static std::atomic<uint32_t> g_sessionListSetDatasNameIdx{ 0 };
+static std::atomic<uint32_t> g_onListItemObjectSetNameIdx{ 0 };
 static bool g_nameIdsInitialized = false;
 
 enum WidgetNameTag : uint8_t {
@@ -1193,6 +1978,13 @@ static void EnsureCachedNameIds() {
     g_resultNewSetMenuSideNameIdx.store(resolveIdx(L"OnSetSelectMenuSide"), std::memory_order_relaxed);
     g_resultNewSetFighterIconNameIdx.store(resolveIdx(L"SetFighterIconTexture"), std::memory_order_relaxed);
     g_resultNewSetIsGhostNameIdx.store(resolveIdx(L"SetIsGhost"), std::memory_order_relaxed);
+    g_mainMenuInitPlayerInfoNameIdx.store(resolveIdx(L"OnInitPlayerInformation"), std::memory_order_relaxed);
+    g_pmAddPlayerNameIdx.store(resolveIdx(L"AddPlayer"), std::memory_order_relaxed);
+    g_pmMoveGroupNameIdx.store(resolveIdx(L"MoveGroup"), std::memory_order_relaxed);
+    g_pmSetBattleGroupNameIdx.store(resolveIdx(L"SetBattleGroup"), std::memory_order_relaxed);
+    g_pmListShowNameIdx.store(resolveIdx(L"Show"), std::memory_order_relaxed);
+    g_sessionListSetDatasNameIdx.store(resolveIdx(L"SetSessionListDatas"), std::memory_order_relaxed);
+    g_onListItemObjectSetNameIdx.store(resolveIdx(L"OnListItemObjectSet"), std::memory_order_relaxed);
 
     std::memset(g_widgetNameTable, 0, sizeof(g_widgetNameTable));
     InsertWidgetNameId(resolveIdx(L"WINS_L"), WT_WinsL);
@@ -1318,11 +2110,51 @@ static inline bool IsResultNewSetIsGhostFunc(const SDK::UFunction* fn) {
     return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
 }
 
+static inline bool IsMainMenuInitPlayerInfoFunc(const SDK::UFunction* fn) {
+    if (!fn) return false;
+    const uint32_t cached = g_mainMenuInitPlayerInfoNameIdx.load(std::memory_order_relaxed);
+    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
+}
+
+static inline bool IsPlayerMatchSinglePlayerFunc(const SDK::UFunction* fn) {
+    if (!fn) return false;
+    const uint32_t idx = GetFNameCompIdx(fn->Name);
+    const uint32_t idAdd = g_pmAddPlayerNameIdx.load(std::memory_order_relaxed);
+    const uint32_t idMove = g_pmMoveGroupNameIdx.load(std::memory_order_relaxed);
+    return (idAdd != 0 && idx == idAdd) || (idMove != 0 && idx == idMove);
+}
+
+static inline bool IsPlayerMatchSetBattleGroupFunc(const SDK::UFunction* fn) {
+    if (!fn) return false;
+    const uint32_t cached = g_pmSetBattleGroupNameIdx.load(std::memory_order_relaxed);
+    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
+}
+
+static inline bool IsPlayerMatchListShowFunc(const SDK::UFunction* fn) {
+    if (!fn) return false;
+    const uint32_t cached = g_pmListShowNameIdx.load(std::memory_order_relaxed);
+    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
+}
+
+static inline bool IsSessionListSetDatasFunc(const SDK::UFunction* fn) {
+    if (!fn) return false;
+    const uint32_t cached = g_sessionListSetDatasNameIdx.load(std::memory_order_relaxed);
+    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
+}
+
+static inline bool IsOnListItemObjectSetFunc(const SDK::UFunction* fn) {
+    if (!fn) return false;
+    const uint32_t cached = g_onListItemObjectSetNameIdx.load(std::memory_order_relaxed);
+    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
+}
+
 static bool HasMissingRuntimeRefs() {
     return !g_widgetClass || !g_imageClass || !g_matInstDynamicClass || !g_canvasSlotClass ||
         !g_textBlockClass || !g_widgetAnimClass || !g_textBlockGetTextFunc || !g_widgetLayoutLibCDO ||
         !g_kismetStringLibCDO || !g_kismetTextLibCDO || !g_getVisibilityFunc ||
-        !g_setVisibilityFunc || !g_setRenderOpacityFunc || !g_stopAnimationFunc ||
+        !g_setVisibilityFunc || !g_setBrushFromTextureFunc || !g_setBrushFromSoftTextureFunc ||
+        !g_setBrushResourceObjectFunc || !g_setBrushFunc || !g_setTexParamFunc ||
+        !g_setRenderOpacityFunc || !g_stopAnimationFunc ||
         !g_playAnimationFunc || !g_isAnimPlayingFunc || !g_slotAsCanvasSlotFunc ||
         !g_canvasSlotSetPosFunc || !g_k2GetTexParamFunc || !g_setVecParamFunc ||
         !g_k2GetVecParamFunc || !g_convStringToNameFunc ||
@@ -1337,7 +2169,9 @@ static bool HasMissingRuntimeRefs() {
         !g_akObjPostAkEventFunc || !g_akObjPostAkEventAsyncFunc ||
         !g_akPostEventAsyncFunc || !g_akPostEventAtLocAsyncFunc ||
         !g_polarisKeyOnFromActorFunc || !g_polarisKeyOnFromAkCompFunc ||
-        !g_resultNewSetPlayerNameFunc || !g_resultNewSetIsGhostFunc;
+        !g_resultNewSetPlayerNameFunc || !g_resultNewSetIsGhostFunc ||
+        !g_mainMenuClass || !g_playerMatchRoomClass ||
+        !g_playerMatchListClass || !g_sessionListClass;
 }
 
 static void RefreshMissingRuntimeRefs() {
@@ -1360,6 +2194,10 @@ static void RefreshMissingRuntimeRefs() {
             else if (!g_battleResultClass && ObjNameEquals(obj, "PolarisUMGBattleResult")) g_battleResultClass = static_cast<SDK::UClass*>(obj);
             else if (!g_appearStageClass && ObjNameEquals(obj, "PolarisUMGAppearStage")) g_appearStageClass = static_cast<SDK::UClass*>(obj);
             else if (!g_dialogClass && ObjNameEquals(obj, "PolarisUMGDialog")) g_dialogClass = static_cast<SDK::UClass*>(obj);
+            else if (!g_mainMenuClass && ObjNameEquals(obj, "PolarisUMGMainMenu")) g_mainMenuClass = static_cast<SDK::UClass*>(obj);
+            else if (!g_playerMatchRoomClass && ObjNameEquals(obj, "PolarisUMGPlayerMatchSessionRoom")) g_playerMatchRoomClass = static_cast<SDK::UClass*>(obj);
+            else if (!g_playerMatchListClass && ObjNameEquals(obj, "PolarisUMGPlayerMatchPlayerList")) g_playerMatchListClass = static_cast<SDK::UClass*>(obj);
+            else if (!g_sessionListClass && ObjNameEquals(obj, "PolarisUMGSessionList")) g_sessionListClass = static_cast<SDK::UClass*>(obj);
             else if (!g_akAudioEventClass && ObjNameEquals(obj, "AkAudioEvent")) g_akAudioEventClass = static_cast<SDK::UClass*>(obj);
             else if (!g_widgetAnimClass && ObjNameEquals(obj, "WidgetAnimation")) g_widgetAnimClass = static_cast<SDK::UClass*>(obj);
         }
@@ -1369,6 +2207,21 @@ static void RefreshMissingRuntimeRefs() {
             }
             else if (!g_setVisibilityFunc && ObjNameEquals(obj, "SetVisibility") && ObjNameEquals(obj->Outer, "Widget")) {
                 g_setVisibilityFunc = static_cast<SDK::UFunction*>(obj);
+            }
+            else if (!g_setBrushFromTextureFunc && ObjNameEquals(obj, "SetBrushFromTexture") && ObjNameEquals(obj->Outer, "Image")) {
+                g_setBrushFromTextureFunc = static_cast<SDK::UFunction*>(obj);
+            }
+            else if (!g_setBrushFromSoftTextureFunc && ObjNameEquals(obj, "SetBrushFromSoftTexture") && ObjNameEquals(obj->Outer, "Image")) {
+                g_setBrushFromSoftTextureFunc = static_cast<SDK::UFunction*>(obj);
+            }
+            else if (!g_setBrushResourceObjectFunc && ObjNameEquals(obj, "SetBrushResourceObject") && ObjNameEquals(obj->Outer, "Image")) {
+                g_setBrushResourceObjectFunc = static_cast<SDK::UFunction*>(obj);
+            }
+            else if (!g_setBrushFunc && ObjNameEquals(obj, "SetBrush") && ObjNameEquals(obj->Outer, "Image")) {
+                g_setBrushFunc = static_cast<SDK::UFunction*>(obj);
+            }
+            else if (!g_setTexParamFunc && ObjNameEquals(obj, "SetTextureParameterValue") && ObjNameEquals(obj->Outer, "MaterialInstanceDynamic")) {
+                g_setTexParamFunc = static_cast<SDK::UFunction*>(obj);
             }
             else if (!g_setRenderOpacityFunc && ObjNameEquals(obj, "SetRenderOpacity") && ObjNameEquals(obj->Outer, "Widget")) {
                 g_setRenderOpacityFunc = static_cast<SDK::UFunction*>(obj);
@@ -1503,6 +2356,11 @@ static bool ResolveUnrealRuntime(void** outProcessEventAddr) {
     g_kismetTextLibCDO = nullptr;
     g_getVisibilityFunc = nullptr;
     g_setVisibilityFunc = nullptr;
+    g_setBrushFromTextureFunc = nullptr;
+    g_setBrushFromSoftTextureFunc = nullptr;
+    g_setBrushResourceObjectFunc = nullptr;
+    g_setBrushFunc = nullptr;
+    g_setTexParamFunc = nullptr;
     g_setRenderOpacityFunc = nullptr;
     g_stopAnimationFunc = nullptr;
     g_playAnimationFunc = nullptr;
@@ -1531,6 +2389,10 @@ static bool ResolveUnrealRuntime(void** outProcessEventAddr) {
     g_battleResultClass = nullptr;
     g_appearStageClass = nullptr;
     g_dialogClass = nullptr;
+    g_mainMenuClass = nullptr;
+    g_playerMatchRoomClass = nullptr;
+    g_playerMatchListClass = nullptr;
+    g_sessionListClass = nullptr;
     g_dialogIsPlayAnimInFunc = nullptr;
     g_dialogInvokeDecideFunc = nullptr;
     g_resultNewSetPlayerNameFunc = nullptr;
@@ -2627,7 +3489,8 @@ enum class DelayedTaskKind {
     ApplyMakuaiLate = 2,
     ApplyResultNew = 3,
     DismissInitialRank = 4,
-    VerifyInitialRankDismiss = 5
+    VerifyInitialRankDismiss = 5,
+    ApplyMenuRanks = 6
 };
 
 struct DelayedTask {
@@ -2662,6 +3525,54 @@ static constexpr ULONGLONG kUrgentSweepCoalesceMs = 16;
 static std::unordered_map<uintptr_t, SDK::ESlateVisibility> g_battleSavedVis;
 static std::unordered_map<uintptr_t, std::unordered_map<uintptr_t, SDK::ESlateVisibility>> g_makuaiSavedVis;
 static std::unordered_map<uintptr_t, SDK::ESlateVisibility> g_resultNewSavedVis;
+static std::unordered_map<uintptr_t, SDK::ESlateVisibility> g_menuRankSavedVis;
+
+struct CachedMenuRankEntry {
+    CachedObjRef ref;
+    uint32_t flagBit = HF_None; // HF_MainMenuRank, HF_PlayerMatchRank, or HF_SessionListRank
+    bool currentlyHidden = false;
+};
+
+static std::unordered_map<uintptr_t, CachedMenuRankEntry> g_cachedMenuRankHides;
+static std::unordered_map<uintptr_t, CachedObjRef> g_capturedMenuRankTextures;
+
+static void RecordCapturedMenuRankTexture(SDK::UObject* texObj) {
+    if (!IsLikelyValidPtr(texObj) || texObj->IsDefaultObject()) return;
+    if (g_capturedMenuRankTextures.size() > 256) {
+        for (auto it = g_capturedMenuRankTextures.begin(); it != g_capturedMenuRankTextures.end(); ) {
+            if (!IsCachedRefLive(it->second)) it = g_capturedMenuRankTextures.erase(it);
+            else ++it;
+        }
+    }
+    g_capturedMenuRankTextures[reinterpret_cast<uintptr_t>(texObj)] = MakeCachedObjRef(texObj);
+}
+
+static bool IsRankTextureObject(const SDK::UObject* texObj) {
+    if (!IsLikelyValidPtr(texObj) || texObj->IsDefaultObject()) return false;
+    const auto it = g_capturedMenuRankTextures.find(reinterpret_cast<uintptr_t>(texObj));
+    if (it != g_capturedMenuRankTextures.end() && IsCachedRefLive(it->second)) {
+        return true;
+    }
+
+    const std::string lower = ToLowerAscii(GetObjName(texObj));
+    return lower.rfind("t_ui_cmn_rnk_", 0) == 0 ||
+        lower.rfind("t_ui_hud_rnk_", 0) == 0 ||
+        lower.rfind("t_ui_rnk_", 0) == 0;
+}
+
+static bool IsMenuRankImageWidget(SDK::UObject* imgObj) {
+    if (!IsLikelyValidPtr(imgObj) || !g_imageClass || imgObj->IsDefaultObject() || !imgObj->IsA(g_imageClass)) {
+        return false;
+    }
+    if (ObjNameStartsWith(imgObj, "Rep_T_UI_CMN_RNK_") ||
+        ObjNameStartsWith(imgObj, "Rep_RNK_") ||
+        ObjNameStartsWith(imgObj, "T_UI_CMN_RNK_")) {
+        return true;
+    }
+    SDK::UObject* texObj = GetTextureFromImageWidget(imgObj);
+    return IsRankTextureObject(texObj);
+}
+
 static CachedObjRef g_cachedResultBonusRP{};
 static CachedObjRef g_lastInitialRank{};
 static int32_t g_initialRankOkId = 0;
@@ -2947,6 +3858,22 @@ static void EnforceCachedBattleHidesFast() {
             SetWidgetOpacity(g_lastInitialRank.ptr, 0.0f);
         }
     }
+
+    if ((hf & (HF_MainMenuRank | HF_PlayerMatchRank | HF_SessionListRank)) != 0 && !g_cachedMenuRankHides.empty()) {
+        for (auto it = g_cachedMenuRankHides.begin(); it != g_cachedMenuRankHides.end(); ) {
+            if (!IsCachedRefLive(it->second.ref)) {
+                g_menuRankSavedVis.erase(it->first);
+                it = g_cachedMenuRankHides.erase(it);
+                continue;
+            }
+            if ((it->second.flagBit & hf) != 0) {
+                SetWidgetOpacity(it->second.ref.ptr, 0.0f);
+                HideWidgetPreservingOrigVis(it->second.ref.ptr, g_menuRankSavedVis);
+                it->second.currentlyHidden = true;
+            }
+            ++it;
+        }
+    }
 }
 
 static void ApplyCachedToggleFast() {
@@ -3027,6 +3954,25 @@ static void ApplyCachedToggleFast() {
                 SetCanvasSlotPosition(shogoRef.ptr, (s == 0) ? xPos : -xPos, kDefaultPanelPosY);
             }
         }
+    }
+
+    for (auto it = g_cachedMenuRankHides.begin(); it != g_cachedMenuRankHides.end(); ) {
+        if (!IsCachedRefLive(it->second.ref)) {
+            g_menuRankSavedVis.erase(it->first);
+            it = g_cachedMenuRankHides.erase(it);
+            continue;
+        }
+        if ((it->second.flagBit & hf) != 0) {
+            SetWidgetOpacity(it->second.ref.ptr, 0.0f);
+            HideWidgetPreservingOrigVis(it->second.ref.ptr, g_menuRankSavedVis);
+            it->second.currentlyHidden = true;
+        }
+        else if (it->second.currentlyHidden) {
+            SetWidgetOpacity(it->second.ref.ptr, 1.0f);
+            RestoreWidgetOrigVis(it->second.ref.ptr, g_menuRankSavedVis);
+            it->second.currentlyHidden = false;
+        }
+        ++it;
     }
 }
 
@@ -3440,7 +4386,11 @@ enum ScreenClassTag : uint8_t {
     SC_BattleResult,
     SC_AppearStage,
     SC_Makuai,
-    SC_ResultNew
+    SC_ResultNew,
+    SC_MainMenu,
+    SC_PlayerMatchRoom,
+    SC_PlayerMatchList,
+    SC_SessionList
 };
 
 struct ScreenClassSlot {
@@ -3468,9 +4418,88 @@ static inline uint8_t ClassifyScreenClass(SDK::UObject* obj) {
         else if (g_makuaiClass && obj->IsA(g_makuaiClass)) tag = SC_Makuai;
         else if (g_resultNewClass && obj->IsA(g_resultNewClass)) tag = SC_ResultNew;
     }
+    if (tag == SC_Other) {
+        if (g_mainMenuClass && obj->IsA(g_mainMenuClass)) tag = SC_MainMenu;
+        else if (g_playerMatchRoomClass && obj->IsA(g_playerMatchRoomClass)) tag = SC_PlayerMatchRoom;
+        else if (g_playerMatchListClass && obj->IsA(g_playerMatchListClass)) tag = SC_PlayerMatchList;
+        else if (g_sessionListClass && obj->IsA(g_sessionListClass)) tag = SC_SessionList;
+    }
     g_screenClassCache[slot].cls = cls;
     g_screenClassCache[slot].tag = tag;
     return tag;
+}
+
+static uint32_t FindMenuRankScreenFlagFast(const SDK::UObject* obj) {
+    if (!obj) return HF_None;
+    const SDK::UObject* cur = obj->Outer;
+    for (int d = 0; d < 24 && IsLikelyValidPtr(cur); ++d) {
+        if (IsLikelyValidPtr(cur->Class) && !cur->IsDefaultObject()) {
+            const uint8_t sc = ClassifyScreenClass(const_cast<SDK::UObject*>(cur));
+            if (sc == SC_MainMenu) return HF_MainMenuRank;
+            if (sc == SC_PlayerMatchRoom || sc == SC_PlayerMatchList) return HF_PlayerMatchRank;
+            if (sc == SC_SessionList) return HF_SessionListRank;
+        }
+        cur = cur->Outer;
+    }
+    return HF_None;
+}
+
+static std::unordered_map<uintptr_t, std::vector<CachedObjRef>> g_sessionRowRankImages;
+
+static void HideAndCacheMenuRankWidget(SDK::UObject* imgObj, uint32_t screenFlag) {
+    if (!IsLikelyValidPtr(imgObj)) return;
+    const auto key = reinterpret_cast<uintptr_t>(imgObj);
+    auto& entry = g_cachedMenuRankHides[key];
+    entry.ref = MakeCachedObjRef(imgObj);
+    entry.flagBit = screenFlag;
+    entry.currentlyHidden = true;
+    SetWidgetOpacity(imgObj, 0.0f);
+    HideWidgetPreservingOrigVis(imgObj, g_menuRankSavedVis);
+}
+
+static void HideSessionRowRankImagesFast(SDK::UObject* rowObj) {
+    if (!IsLikelyValidPtr(rowObj) || !g_gobjects || !g_imageClass) return;
+    const auto rowKey = reinterpret_cast<uintptr_t>(rowObj);
+    auto it = g_sessionRowRankImages.find(rowKey);
+    if (it != g_sessionRowRankImages.end() && !it->second.empty()) {
+        bool allLive = true;
+        for (const auto& ref : it->second) {
+            if (!IsCachedRefLive(ref)) {
+                allLive = false;
+                break;
+            }
+            HideAndCacheMenuRankWidget(ref.ptr, HF_SessionListRank);
+        }
+        if (allLive) return;
+        it->second.clear();
+    }
+
+    auto& list = g_sessionRowRankImages[rowKey];
+    const int32_t total = g_gobjects->Num();
+    for (int32_t i = 0; i < total; ++i) {
+        SDK::UObject* obj = g_gobjects->GetByIndex(i);
+        if (!IsLikelyValidPtr(obj) || !IsLikelyValidPtr(obj->Class) || obj->IsDefaultObject()) continue;
+        if (!obj->IsA(g_imageClass) || IsArchetypeOrCDOFast(obj)) continue;
+        if (!HasAncestorObjectFast(obj, rowObj, 8)) continue;
+        if (IsMenuRankImageWidget(obj)) {
+            list.push_back(MakeCachedObjRef(obj));
+            HideAndCacheMenuRankWidget(obj, HF_SessionListRank);
+        }
+    }
+}
+
+static void HideMenuRanksUnderScreenFast(SDK::UObject* screenObj, uint32_t screenFlag) {
+    if (!IsLikelyValidPtr(screenObj) || !g_gobjects || !g_imageClass) return;
+    const int32_t total = g_gobjects->Num();
+    for (int32_t i = 0; i < total; ++i) {
+        SDK::UObject* obj = g_gobjects->GetByIndex(i);
+        if (!IsLikelyValidPtr(obj) || !IsLikelyValidPtr(obj->Class) || obj->IsDefaultObject()) continue;
+        if (!obj->IsA(g_imageClass) || IsArchetypeOrCDOFast(obj)) continue;
+        if (!HasAncestorObjectFast(obj, screenObj, 24)) continue;
+        if (IsMenuRankImageWidget(obj)) {
+            HideAndCacheMenuRankWidget(obj, screenFlag);
+        }
+    }
 }
 
 static bool IsGoDPromotionSoundAsset(const SDK::UObject* obj) {
@@ -3567,6 +4596,9 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
     const bool hidePowerR = enabled && cfg.hideTekkenPower && (cfg.targetPower == 2 || cfg.targetPower == 3);
     const bool hideRanksL = enabled && cfg.hidePlayerRanks && (cfg.targetRanks == 1 || cfg.targetRanks == 3);
     const bool hideRanksR = enabled && cfg.hidePlayerRanks && (cfg.targetRanks == 2 || cfg.targetRanks == 3);
+    const bool hideMainMenuRank = enabled && cfg.hidePlayerRanks && cfg.hideMainMenuRank;
+    const bool hidePlayerMatchRank = enabled && cfg.hidePlayerRanks && cfg.hidePlayerMatchRank;
+    const bool hideSessionListRank = enabled && cfg.hidePlayerRanks && cfg.hideSessionListRank;
     const bool hideRankChanceL = enabled && cfg.hideRankChanceHud && (cfg.targetRankChanceHud == 1 || cfg.targetRankChanceHud == 3);
     const bool hideRankChanceR = enabled && cfg.hideRankChanceHud && (cfg.targetRankChanceHud == 2 || cfg.targetRankChanceHud == 3);
     const bool hidePanelL = enabled && cfg.hidePlayerPanels && (cfg.targetPanel == 1 || cfg.targetPanel == 3);
@@ -3591,6 +4623,9 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
         (g_appliedEnabled && g_appliedCfg.hideTopStats && (g_appliedCfg.targetTopStats == 2 || g_appliedCfg.targetTopStats == 3));
     const bool restoreRanksL = !hideOnlyPass && !hideRanksL && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && (g_appliedCfg.targetRanks == 1 || g_appliedCfg.targetRanks == 3));
     const bool restoreRanksR = !hideOnlyPass && !hideRanksR && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && (g_appliedCfg.targetRanks == 2 || g_appliedCfg.targetRanks == 3));
+    const bool restoreMainMenuRank = !hideOnlyPass && !hideMainMenuRank && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hideMainMenuRank);
+    const bool restorePlayerMatchRank = !hideOnlyPass && !hidePlayerMatchRank && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hidePlayerMatchRank);
+    const bool restoreSessionListRank = !hideOnlyPass && !hideSessionListRank && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hideSessionListRank);
     const bool restoreRankChanceL = !hideOnlyPass && !hideRankChanceL && (g_appliedEnabled && g_appliedCfg.hideRankChanceHud && (g_appliedCfg.targetRankChanceHud == 1 || g_appliedCfg.targetRankChanceHud == 3));
     const bool restoreRankChanceR = !hideOnlyPass && !hideRankChanceR && (g_appliedEnabled && g_appliedCfg.hideRankChanceHud && (g_appliedCfg.targetRankChanceHud == 2 || g_appliedCfg.targetRankChanceHud == 3));
     const bool restorePanelL = !hideOnlyPass && !hidePanelL && (g_appliedEnabled && g_appliedCfg.hidePlayerPanels && (g_appliedCfg.targetPanel == 1 || g_appliedCfg.targetPanel == 3));
@@ -3605,6 +4640,15 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
     const bool needHideNameScan =
         wantHideNameSide[0] || wantHideNameSide[1] || (!hideOnlyPass && !g_hideNameSideActive.empty());
 
+    const bool needMenuRankWork =
+        hideMainMenuRank || hidePlayerMatchRank || hideSessionListRank ||
+        restoreMainMenuRank || restorePlayerMatchRank || restoreSessionListRank ||
+        (!hideOnlyPass && !g_cachedMenuRankHides.empty());
+    const uint32_t activeMenuRankMask =
+        (hideMainMenuRank ? HF_MainMenuRank : 0u) |
+        (hidePlayerMatchRank ? HF_PlayerMatchRank : 0u) |
+        (hideSessionListRank ? HF_SessionListRank : 0u);
+
     const bool needBattleWork =
         hideWinsL || hideWinsR || hidePowerL || hidePowerR || hideRanksL || hideRanksR ||
         hideRankChanceL || hideRankChanceR || restoreRankChanceL || restoreRankChanceR ||
@@ -3614,7 +4658,7 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
     const bool needScreenWork =
         enabled || restoreProg || restorePromo || restorePrompts || restoreRankPoints ||
         restoreRanksL || restoreRanksR || restorePowerL || restorePowerR ||
-        restoreTopStatsL || restoreTopStatsR ||
+        restoreTopStatsL || restoreTopStatsR || needMenuRankWork ||
         (!hideOnlyPass && (!g_makuaiHideNameSideActive.empty() || !g_resultNewPlayerState.empty() ||
             !g_mutedGoDPromoEvents.empty() || !g_mutedRankGaugeEvents.empty()));
 
@@ -3880,6 +4924,30 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
         if (hideProg && IsRankGaugeSoundAsset(obj)) {
             MuteAkEventAsset(obj, g_mutedRankGaugeEvents);
             continue;
+        }
+
+        if (needMenuRankWork && g_imageClass && obj->IsA(g_imageClass) && !IsArchetypeOrCDOFast(obj)) {
+            const uint32_t menuRankFlag = FindMenuRankScreenFlagFast(obj);
+            if (menuRankFlag != HF_None && IsMenuRankImageWidget(obj)) {
+                const auto key = reinterpret_cast<uintptr_t>(obj);
+                if ((menuRankFlag & activeMenuRankMask) != 0) {
+                    auto& entry = g_cachedMenuRankHides[key];
+                    entry.ref = MakeCachedObjRef(obj);
+                    entry.flagBit = menuRankFlag;
+                    entry.currentlyHidden = true;
+                    SetWidgetOpacity(obj, 0.0f);
+                    HideWidgetPreservingOrigVis(obj, g_menuRankSavedVis);
+                }
+                else if (!hideOnlyPass) {
+                    const auto it = g_cachedMenuRankHides.find(key);
+                    if (it != g_cachedMenuRankHides.end() && it->second.currentlyHidden) {
+                        SetWidgetOpacity(obj, 1.0f);
+                        RestoreWidgetOrigVis(obj, g_menuRankSavedVis);
+                        it->second.currentlyHidden = false;
+                    }
+                }
+                continue;
+            }
         }
 
         const uint8_t scTag = ClassifyScreenClass(obj);
@@ -4332,6 +5400,22 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
         g_cachedResultBonusRP.Clear();
     }
 
+    if (needMenuRankWork) {
+        for (auto it = g_cachedMenuRankHides.begin(); it != g_cachedMenuRankHides.end(); ) {
+            if (!IsCachedRefLive(it->second.ref)) {
+                g_menuRankSavedVis.erase(it->first);
+                it = g_cachedMenuRankHides.erase(it);
+                continue;
+            }
+            if ((it->second.flagBit & activeMenuRankMask) == 0 && !hideOnlyPass && it->second.currentlyHidden) {
+                SetWidgetOpacity(it->second.ref.ptr, 1.0f);
+                RestoreWidgetOrigVis(it->second.ref.ptr, g_menuRankSavedVis);
+                it->second.currentlyHidden = false;
+            }
+            ++it;
+        }
+    }
+
     if (!hideOnlyPass) {
         g_appliedEnabled = enabled;
         g_appliedCfg = cfg;
@@ -4442,6 +5526,9 @@ static void ProcessDelayedTasksOnGameThread() {
             break;
         case DelayedTaskKind::VerifyInitialRankDismiss:
             VerifyInitialRankDismissOnGameThread(task.target, task.targetPlayerSnapshot);
+            break;
+        case DelayedTaskKind::ApplyMenuRanks:
+            g_urgentHideSweep.store(true, std::memory_order_release);
             break;
         }
     }
@@ -4658,6 +5745,91 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
         }
     }
 
+    // 0-menu-rank. Capture rank textures & trigger sweeps on Main Menu, Player Match, and Session List
+    if (fn && obj && obj->Class && !obj->IsDefaultObject() && !IsArchetypeOrCDOFast(obj)) {
+        const uint8_t scTag = ClassifyScreenClass(obj);
+        if (scTag == SC_MainMenu && params && IsLikelyValidPtr(params) && IsMainMenuInitPlayerInfoFunc(fn)) {
+            struct MainMenuInitPlayerInfoParams {
+                SDK::FString player_name;    // 0x00
+                SDK::UObject* rank_texture;  // 0x10
+            };
+            const auto* p = reinterpret_cast<const MainMenuInitPlayerInfoParams*>(params);
+            if (IsLikelyValidPtr(p->rank_texture)) {
+                RecordCapturedMenuRankTexture(p->rank_texture);
+            }
+            if ((hfFast & HF_MainMenuRank) != 0) {
+                ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 80);
+            }
+        }
+        else if (scTag == SC_PlayerMatchRoom && params && IsLikelyValidPtr(params)) {
+            if (IsPlayerMatchSinglePlayerFunc(fn)) {
+                const auto* raw = reinterpret_cast<const uint8_t*>(params);
+                SDK::UObject* rankS = *reinterpret_cast<SDK::UObject* const*>(raw + 0x70);
+                SDK::UObject* rankL = *reinterpret_cast<SDK::UObject* const*>(raw + 0x78);
+                if (IsLikelyValidPtr(rankS)) RecordCapturedMenuRankTexture(rankS);
+                if (IsLikelyValidPtr(rankL)) RecordCapturedMenuRankTexture(rankL);
+                if ((hfFast & HF_PlayerMatchRank) != 0) {
+                    ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 80);
+                }
+            }
+            else if (IsPlayerMatchSetBattleGroupFunc(fn)) {
+                struct RawTArray { const uint8_t* Data; int32_t Num; int32_t Max; };
+                const auto* arr = reinterpret_cast<const RawTArray*>(params);
+                if (IsLikelyValidPtr(arr->Data) && arr->Num > 0 && arr->Num <= 64) {
+                    for (int32_t i = 0; i < arr->Num; ++i) {
+                        const uint8_t* elem = arr->Data + static_cast<size_t>(i) * 0xE0;
+                        SDK::UObject* rankS = *reinterpret_cast<SDK::UObject* const*>(elem + 0x70);
+                        SDK::UObject* rankL = *reinterpret_cast<SDK::UObject* const*>(elem + 0x78);
+                        if (IsLikelyValidPtr(rankS)) RecordCapturedMenuRankTexture(rankS);
+                        if (IsLikelyValidPtr(rankL)) RecordCapturedMenuRankTexture(rankL);
+                    }
+                }
+                if ((hfFast & HF_PlayerMatchRank) != 0) {
+                    ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 80);
+                }
+            }
+        }
+        else if (scTag == SC_PlayerMatchList && params && IsLikelyValidPtr(params) && IsPlayerMatchListShowFunc(fn)) {
+            struct RawTArray { const uint8_t* Data; int32_t Num; int32_t Max; };
+            const auto* arr = reinterpret_cast<const RawTArray*>(params);
+            if (IsLikelyValidPtr(arr->Data) && arr->Num > 0 && arr->Num <= 64) {
+                for (int32_t i = 0; i < arr->Num; ++i) {
+                    const uint8_t* elem = arr->Data + static_cast<size_t>(i) * 0xE0;
+                    SDK::UObject* rankS = *reinterpret_cast<SDK::UObject* const*>(elem + 0x70);
+                    SDK::UObject* rankL = *reinterpret_cast<SDK::UObject* const*>(elem + 0x78);
+                    if (IsLikelyValidPtr(rankS)) RecordCapturedMenuRankTexture(rankS);
+                    if (IsLikelyValidPtr(rankL)) RecordCapturedMenuRankTexture(rankL);
+                }
+            }
+            if ((hfFast & HF_PlayerMatchRank) != 0) {
+                ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 80);
+            }
+        }
+        else if (scTag == SC_SessionList && params && IsLikelyValidPtr(params) && IsSessionListSetDatasFunc(fn)) {
+            struct RawTArray { const uint8_t* Data; int32_t Num; int32_t Max; };
+            const auto* arr = reinterpret_cast<const RawTArray*>(params);
+            if (IsLikelyValidPtr(arr->Data) && arr->Num > 0 && arr->Num <= 256) {
+                for (int32_t i = 0; i < arr->Num; ++i) {
+                    const uint8_t* elem = arr->Data + static_cast<size_t>(i) * 0xF8;
+                    SDK::UObject* hostRank = *reinterpret_cast<SDK::UObject* const*>(elem + 0xB8);
+                    if (IsLikelyValidPtr(hostRank)) RecordCapturedMenuRankTexture(hostRank);
+                }
+            }
+            if ((hfFast & HF_SessionListRank) != 0) {
+                origPE(obj, fn, params);
+                HideMenuRanksUnderScreenFast(obj, HF_SessionListRank);
+                ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 40);
+                return true;
+            }
+        }
+        else if ((hfFast & HF_SessionListRank) != 0 && IsOnListItemObjectSetFunc(fn) &&
+            FindMenuRankScreenFlagFast(obj) == HF_SessionListRank) {
+            origPE(obj, fn, params);
+            HideSessionRowRankImagesFast(obj);
+            return true;
+        }
+    }
+
     // 0a. Track which HUD sides are real online players before SetVisibility fires
     if (fn && params && IsLikelyValidPtr(params) && obj && obj->Class && !obj->IsDefaultObject() &&
         IsOnlineIdSetterFunc(fn) && ClassifyScreenClass(obj) == SC_HudPlayer) {
@@ -4826,6 +5998,97 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                     targetSavedVis.erase(key);
                 }
             }
+            if (!shouldBlock && (hf & (HF_MainMenuRank | HF_PlayerMatchRank | HF_SessionListRank)) != 0 &&
+                !g_cachedMenuRankHides.empty()) {
+                const auto it = g_cachedMenuRankHides.find(reinterpret_cast<uintptr_t>(obj));
+                if (it != g_cachedMenuRankHides.end() && (it->second.flagBit & hf) != 0) {
+                    const SDK::ESlateVisibility reqVis = *reinterpret_cast<const SDK::ESlateVisibility*>(params);
+                    if (!IsVisHiddenOrCollapsed(reqVis)) {
+                        g_menuRankSavedVis[it->first] = reqVis;
+                        SetWidgetOpacity(obj, 0.0f);
+                        SDK::ESlateVisibility hiddenVis = SDK::ESlateVisibility::Hidden;
+                        origPE(obj, fn, &hiddenVis);
+                        it->second.currentlyHidden = true;
+                        return true;
+                    }
+                }
+            }
+            if (!shouldBlock && (hf & HF_SessionListRank) != 0 &&
+                IsMenuRankImageWidget(obj) && !IsArchetypeOrCDOFast(obj) &&
+                FindMenuRankScreenFlagFast(obj) == HF_SessionListRank) {
+                const SDK::ESlateVisibility reqVis = *reinterpret_cast<const SDK::ESlateVisibility*>(params);
+                if (!IsVisHiddenOrCollapsed(reqVis)) {
+                    g_menuRankSavedVis[reinterpret_cast<uintptr_t>(obj)] = reqVis;
+                }
+                HideAndCacheMenuRankWidget(obj, HF_SessionListRank);
+                SDK::ESlateVisibility hiddenVis = SDK::ESlateVisibility::Hidden;
+                origPE(obj, fn, &hiddenVis);
+                return true;
+            }
+        }
+    }
+
+    // 0a2. Block UMG animations from fading cached menu rank widgets back to opaque
+    if (fn && fn == g_setRenderOpacityFunc && params && IsLikelyValidPtr(params) && obj && !obj->IsDefaultObject()) {
+        if ((hfFast & (HF_MainMenuRank | HF_PlayerMatchRank | HF_SessionListRank)) != 0 && !g_cachedMenuRankHides.empty()) {
+            const auto it = g_cachedMenuRankHides.find(reinterpret_cast<uintptr_t>(obj));
+            if (it != g_cachedMenuRankHides.end() && (it->second.flagBit & hfFast) != 0) {
+                const float reqOpacity = *reinterpret_cast<const float*>(params);
+                if (reqOpacity > 0.0f) {
+                    float zeroOpacity = 0.0f;
+                    origPE(obj, fn, &zeroOpacity);
+                    HideWidgetPreservingOrigVis(obj, g_menuRankSavedVis);
+                    it->second.currentlyHidden = true;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 0a3. Intercept UImage brush & MID texture updates synchronously before Slate renders the frame
+    if (fn && obj && params && IsLikelyValidPtr(obj) && IsLikelyValidPtr(params) && !obj->IsDefaultObject() &&
+        (fn == g_setBrushFromTextureFunc || fn == g_setBrushFromSoftTextureFunc ||
+            fn == g_setBrushResourceObjectFunc || fn == g_setBrushFunc || fn == g_setTexParamFunc)) {
+        const uint32_t hf = hfFast;
+        if ((hf & (HF_MainMenuRank | HF_PlayerMatchRank | HF_SessionListRank)) != 0 && !IsArchetypeOrCDOFast(obj)) {
+            if (fn == g_setBrushFromTextureFunc || fn == g_setBrushResourceObjectFunc) {
+                SDK::UObject* texObj = *reinterpret_cast<SDK::UObject* const*>(params);
+                if ((IsLikelyValidPtr(texObj) && IsRankTextureObject(texObj)) || IsMenuRankImageWidget(obj)) {
+                    const uint32_t screenFlag = FindMenuRankScreenFlagFast(obj);
+                    if (screenFlag != HF_None && (hf & screenFlag) != 0) {
+                        origPE(obj, fn, params);
+                        HideAndCacheMenuRankWidget(obj, screenFlag);
+                        return true;
+                    }
+                }
+            }
+            else if (fn == g_setBrushFromSoftTextureFunc || fn == g_setBrushFunc) {
+                const uint32_t screenFlag = FindMenuRankScreenFlagFast(obj);
+                if (screenFlag != HF_None && (hf & screenFlag) != 0) {
+                    origPE(obj, fn, params);
+                    if (IsMenuRankImageWidget(obj)) {
+                        HideAndCacheMenuRankWidget(obj, screenFlag);
+                    }
+                    return true;
+                }
+            }
+            else if (fn == g_setTexParamFunc) {
+                SDK::UObject* texObj = *reinterpret_cast<SDK::UObject* const*>(reinterpret_cast<const uint8_t*>(params) + 0x08);
+                if (IsLikelyValidPtr(texObj) && IsRankTextureObject(texObj)) {
+                    const uint32_t screenFlag = FindMenuRankScreenFlagFast(obj);
+                    if (screenFlag != HF_None && (hf & screenFlag) != 0) {
+                        origPE(obj, fn, params);
+                        SDK::UObject* outerObj = obj->Outer;
+                        if (g_imageClass && IsLikelyValidPtr(outerObj) && outerObj->IsA(g_imageClass) && !IsArchetypeOrCDOFast(outerObj)) {
+                            HideAndCacheMenuRankWidget(outerObj, screenFlag);
+                        }
+                        else if (screenFlag == HF_SessionListRank && IsLikelyValidPtr(outerObj)) {
+                            HideSessionRowRankImagesFast(outerObj);
+                        }
+                        return true;
+                    }
+                }
+            }
         }
     }
 
@@ -4842,6 +6105,23 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
             g_cachedResultBonusRP.Clear();
             g_resultNewSavedVis.clear();
             g_resultNewPlayerState.erase(reinterpret_cast<uintptr_t>(obj));
+        }
+        else if (scTag == SC_MainMenu || scTag == SC_PlayerMatchRoom ||
+            scTag == SC_PlayerMatchList || scTag == SC_SessionList) {
+            if (scTag == SC_SessionList) {
+                g_sessionRowRankImages.clear();
+            }
+            const uint32_t dropFlag = (scTag == SC_MainMenu) ? HF_MainMenuRank
+                : (scTag == SC_SessionList ? HF_SessionListRank : HF_PlayerMatchRank);
+            for (auto it = g_cachedMenuRankHides.begin(); it != g_cachedMenuRankHides.end(); ) {
+                if (it->second.flagBit == dropFlag || !IsCachedRefLive(it->second.ref)) {
+                    g_menuRankSavedVis.erase(it->first);
+                    it = g_cachedMenuRankHides.erase(it);
+                }
+                else {
+                    ++it;
+                }
+            }
         }
         else if (LookupWidgetNameTag(GetFNameCompIdx(obj->Name)) == WT_ResultBonusMenuRP) {
             if (g_cachedResultBonusRP.ptr == obj) g_cachedResultBonusRP.Clear();
@@ -5023,6 +6303,11 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                         }
                     }
                 }
+                else if ((scTag == SC_MainMenu && (hfFast & HF_MainMenuRank) != 0) ||
+                    ((scTag == SC_PlayerMatchRoom || scTag == SC_PlayerMatchList) && (hfFast & HF_PlayerMatchRank) != 0) ||
+                    (scTag == SC_SessionList && (hfFast & HF_SessionListRank) != 0)) {
+                    ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 100);
+                }
             }
         }
     }
@@ -5203,7 +6488,8 @@ static LRESULT CALLBACK hkWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     }
 
     const bool anyUiOpen = g_menuOpen.load(std::memory_order_relaxed) ||
-        g_firstTimeSetupOpen.load(std::memory_order_relaxed);
+        g_firstTimeSetupOpen.load(std::memory_order_relaxed) ||
+        g_updatePopupOpen.load(std::memory_order_relaxed);
     const bool imguiReady = g_imguiReady.load(std::memory_order_acquire);
     const bool typingInTextBox = anyUiOpen && imguiReady && ImGui::GetIO().WantTextInput;
 
@@ -5378,14 +6664,146 @@ static void PositionBadgeWindow(
     ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
 }
 
+struct ChangelogSegment {
+    bool isLink = false;
+    std::string text;
+    std::string url;
+};
+
+static std::vector<ChangelogSegment> ParseChangelogSegments(const std::string& raw) {
+    std::vector<ChangelogSegment> out;
+    size_t pos = 0;
+
+    while (pos < raw.size()) {
+        const size_t openBracket = raw.find('[', pos);
+        if (openBracket == std::string::npos) {
+            out.push_back({ false, raw.substr(pos), {} });
+            break;
+        }
+
+        const size_t closeBracket = raw.find(']', openBracket + 1);
+        const bool hasParen = (closeBracket != std::string::npos &&
+            closeBracket + 1 < raw.size() &&
+            raw[closeBracket + 1] == '(');
+        const size_t closeParen = hasParen ? raw.find(')', closeBracket + 2) : std::string::npos;
+
+        if (!hasParen || closeParen == std::string::npos) {
+            out.push_back({ false, raw.substr(pos, closeBracket - openBracket + 1), {} });
+            pos = closeBracket + 1;
+            continue;
+        }
+
+        if (openBracket > pos) {
+            out.push_back({ false, raw.substr(pos, openBracket - pos), {} });
+        }
+
+        const std::string label = raw.substr(openBracket + 1, closeBracket - (openBracket + 1));
+        const std::string url = raw.substr(closeBracket + 2, closeParen - (closeBracket + 2));
+        if (!label.empty() && !url.empty()) {
+            out.push_back({ true, label, url });
+        }
+        else {
+            out.push_back({ false, raw.substr(openBracket, closeParen - openBracket + 1), {} });
+        }
+
+        pos = closeParen + 1;
+    }
+
+    return out;
+}
+
+static void DrawChangelogWithLinks(const std::string& rawChangelog, float wrapWidth) {
+    const ImVec4 linkCol = ImVec4(0.40f, 0.72f, 1.00f, 1.00f);
+    const ImVec4 hoverCol = ImVec4(0.60f, 0.85f, 1.00f, 1.00f);
+    const float maxRight = ImGui::GetCursorPosX() + wrapWidth;
+    int idCounter = 0;
+
+    const std::vector<ChangelogSegment> segments = ParseChangelogSegments(rawChangelog);
+    for (const auto& seg : segments) {
+        if (!seg.isLink) {
+            size_t lineStart = 0;
+            while (lineStart <= seg.text.size()) {
+                const size_t nl = seg.text.find('\n', lineStart);
+                const bool hasNewline = (nl != std::string::npos);
+                std::string piece = hasNewline
+                    ? seg.text.substr(lineStart, nl - lineStart)
+                    : seg.text.substr(lineStart);
+
+                size_t wordStart = 0;
+                while (wordStart < piece.size()) {
+                    const size_t spacePos = piece.find(' ', wordStart);
+                    const std::string token = (spacePos == std::string::npos)
+                        ? piece.substr(wordStart)
+                        : piece.substr(wordStart, spacePos - wordStart + 1);
+
+                    const float tokenW = ImGui::CalcTextSize(token.c_str()).x;
+                    if (ImGui::GetCursorPosX() > ImGui::GetStyle().WindowPadding.x &&
+                        ImGui::GetCursorPosX() + tokenW > maxRight) {
+                        ImGui::NewLine();
+                    }
+
+                    ImGui::PushID(idCounter++);
+                    ImGui::TextUnformatted(token.c_str());
+                    ImGui::PopID();
+                    ImGui::SameLine(0.0f, 0.0f);
+
+                    if (spacePos == std::string::npos) break;
+                    wordStart = spacePos + 1;
+                }
+
+                if (hasNewline) {
+                    ImGui::NewLine();
+                    lineStart = nl + 1;
+                }
+                else {
+                    break;
+                }
+            }
+        }
+        else {
+            const float linkW = ImGui::CalcTextSize(seg.text.c_str()).x;
+            if (ImGui::GetCursorPosX() > ImGui::GetStyle().WindowPadding.x &&
+                ImGui::GetCursorPosX() + linkW > maxRight) {
+                ImGui::NewLine();
+            }
+
+            ImGui::PushID(idCounter++);
+            ImGui::TextColored(linkCol, "%s", seg.text.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                const ImVec2 min = ImGui::GetItemRectMin();
+                const ImVec2 max = ImGui::GetItemRectMax();
+                ImGui::GetWindowDrawList()->AddLine(
+                    ImVec2(min.x, max.y),
+                    ImVec2(max.x, max.y),
+                    ImGui::GetColorU32(hoverCol)
+                );
+                if (ImGui::BeginItemTooltip()) {
+                    ImGui::TextUnformatted(seg.url.c_str());
+                    ImGui::EndTooltip();
+                }
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    ShellExecuteA(nullptr, "open", seg.url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            }
+            ImGui::PopID();
+            ImGui::SameLine(0.0f, 0.0f);
+        }
+    }
+
+    ImGui::NewLine();
+}
+
 static void DrawOverlays() {
     ImGuiIO& io = ImGui::GetIO();
     const bool menuOpen = g_menuOpen.load(std::memory_order_relaxed);
     const bool setupOpen = g_firstTimeSetupOpen.load(std::memory_order_relaxed);
+    const bool updatePopupOpen = g_updatePopupOpen.load(std::memory_order_relaxed);
     const bool modEnabled = g_modEnabled.load(std::memory_order_relaxed);
     const bool resolverReady = g_resolverReady.load(std::memory_order_acquire);
     const bool resolverDone = g_resolverDone.load(std::memory_order_acquire);
-    io.MouseDrawCursor = menuOpen || setupOpen;
+    io.MouseDrawCursor = menuOpen || setupOpen || updatePopupOpen;
+    const char* displayModTitle = kIsTestBuild ? "Tranquility [TEST]" : kModName;
 
     if (menuOpen != g_wasMenuOpen) {
         g_applyBadgeCustomPosOnce = true;
@@ -5478,27 +6896,27 @@ static void DrawOverlays() {
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, badgeAlpha);
         if (ImGui::Begin("##TranquilityStartupBadge", nullptr, badgeFlags)) {
             if (!resolverDone) {
-                ImGui::Text("%s: Initializing...", kModName);
+                ImGui::Text("%s: Initializing...", displayModTitle);
             }
             else if (resolverReady) {
                 const std::string statusText = BuildEnabledStatusText(snap, modEnabled);
                 if (draggableNow) {
                     ImGui::Text("%s: %s | [%s] Toggle | [%s] Menu  (Drag to move)",
-                        kModName,
+                        displayModTitle,
                         statusText.c_str(),
                         FormatKeyBind(snap.toggleModBind).c_str(),
                         FormatKeyBind(snap.menuBind).c_str());
                 }
                 else {
                     ImGui::Text("%s: %s | [%s] Toggle | [%s] Menu",
-                        kModName,
+                        displayModTitle,
                         statusText.c_str(),
                         FormatKeyBind(snap.toggleModBind).c_str(),
                         FormatKeyBind(snap.menuBind).c_str());
                 }
             }
             else {
-                ImGui::Text("%s Error: %s", kModName, g_resolverStatus);
+                ImGui::Text("%s Error: %s", displayModTitle, g_resolverStatus);
             }
 
             if (draggableNow) {
@@ -5711,11 +7129,118 @@ static void DrawOverlays() {
         ReleaseSetupSlot();
     }
 
+    // 3b. New Update Available popup (non-forced, with changelog & restart reminder)
+    if (updatePopupOpen) {
+        UpdateInfo updSnap{};
+        {
+            std::lock_guard<std::mutex> lock(g_updateMutex);
+            updSnap = g_updateInfo;
+        }
+
+        const int slot = AcquireUpdateSlot();
+        const float offset = static_cast<float>(slot) * 40.0f;
+        ImGui::SetNextWindowPos(
+            ImVec2(io.DisplaySize.x * 0.5f + offset, io.DisplaySize.y * 0.5f + offset),
+            ImGuiCond_FirstUseEver,
+            ImVec2(0.5f, 0.5f)
+        );
+        ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_FirstUseEver);
+
+        bool popupKeepOpen = true;
+        const char* popupTitle = kIsTestBuild
+            ? "Tranquility [TEST] - New Update Available"
+            : "Tranquility - New Update Available";
+        if (ImGui::Begin(popupTitle, &popupKeepOpen, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
+            if (kIsTestBuild) {
+                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "[TEST BUILD]");
+                ImGui::SameLine();
+            }
+            ImGui::Text("Current: v%s  ->  Latest: v%s", kModVersion, updSnap.latestVersion.c_str());
+            ImGui::Separator();
+
+            ImGui::TextDisabled("Changelog:");
+            ImGui::BeginChild("##TranquilityChangelogScroll", ImVec2(455.0f, 150.0f), ImGuiChildFlags_Borders);
+            const float wrapWidth = ImGui::GetContentRegionAvail().x;
+            DrawChangelogWithLinks(updSnap.changelog, wrapWidth);
+            ImGui::EndChild();
+
+            ImGui::Separator();
+
+            if (updSnap.state == UpdateState::Downloading) {
+                float frac = 0.0f;
+                if (updSnap.totalBytes > 0) {
+                    frac = ClampFloat(static_cast<float>(updSnap.bytesDownloaded) / static_cast<float>(updSnap.totalBytes), 0.0f, 1.0f);
+                }
+                ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f));
+                ImGui::TextDisabled("%s", updSnap.statusMessage.c_str());
+            }
+            else if (updSnap.state == UpdateState::Installed) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.95f, 0.45f, 1.0f));
+                ImGui::TextWrapped("Update installed (v%s). Restart Tekken 8 to apply the new version.", updSnap.latestVersion.c_str());
+                ImGui::PopStyleColor();
+
+                if (!updSnap.backupAsiName.empty()) {
+                    ImGui::TextDisabled("Backup saved: %s%s%s",
+                        updSnap.backupAsiName.c_str(),
+                        updSnap.backupIniName.empty() ? "" : " & ",
+                        updSnap.backupIniName.c_str());
+                }
+                ImGui::TextDisabled("You can keep using the mod normally during this session.");
+
+                if (ImGui::Button("Close")) {
+                    popupKeepOpen = false;
+                }
+            }
+            else if (updSnap.state == UpdateState::Error) {
+                ImGui::TextColored(ImVec4(1.0f, 0.38f, 0.38f, 1.0f), "Update failed: %s", updSnap.statusMessage.c_str());
+                if (ImGui::Button("Retry")) {
+                    StartUpdateDownloadAsync();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Open Release Page") && !updSnap.releasePageUrl.empty()) {
+                    ShellExecuteA(nullptr, "open", updSnap.releasePageUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Close")) {
+                    popupKeepOpen = false;
+                }
+            }
+            else {
+                ImGui::TextDisabled("Your settings will be preserved. The new version applies on next launch.");
+                if (ImGui::Button("Update Now")) {
+                    StartUpdateDownloadAsync();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Later")) {
+                    popupKeepOpen = false;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Don't Show Again")) {
+                    {
+                        std::lock_guard<std::mutex> lock(g_cfgMutex);
+                        g_cfg.checkForUpdatesOnLaunch = false;
+                    }
+                    SaveConfig();
+                    popupKeepOpen = false;
+                }
+            }
+        }
+        ImGui::End();
+
+        if (!popupKeepOpen) {
+            g_updatePopupOpen.store(false, std::memory_order_relaxed);
+            ReleaseUpdateSlot();
+        }
+    }
+    else {
+        ReleaseUpdateSlot();
+    }
+
     // 4. Settings GUI window (with progressive disclosure)
     if (menuOpen) {
         bool open = true;
         ImGui::SetNextWindowSize(ImVec2(430.0f, 0.0f), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin(kModName, &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::Begin(displayModTitle, &open, ImGuiWindowFlags_AlwaysAutoResize)) {
             bool optionsChanged = false;
             bool configChanged = false;
 
@@ -5802,7 +7327,7 @@ static void DrawOverlays() {
                 }
 
                 if (ImGui::Checkbox("Hide Player Ranks", &snap.hidePlayerRanks)) optionsChanged = true;
-                HelpMarker("Hides player ranks on the Loading Screen and in Battle. Also hides Promotion/Demotion Chance text underneath ranks in Battle.");
+                HelpMarker("Hides player ranks on the Loading Screen and in Battle, with optional toggles below for Main Menu, Player Match, and Session List. Also hides Promotion/Demotion Chance text underneath ranks in Battle.");
 
                 if (snap.hidePlayerRanks) {
                     ImGui::Indent(16.0f);
@@ -5812,7 +7337,16 @@ static void DrawOverlays() {
                         snap.targetRanks = targetRanksIdx + 1;
                         optionsChanged = true;
                     }
-                    HelpMarker("Determines which player's rank is hidden.");
+                    HelpMarker("Determines which player's rank is hidden in Battle HUD and on the Loading Screen.");
+
+                    if (ImGui::Checkbox("Hide Rank on Main Menu", &snap.hideMainMenuRank)) optionsChanged = true;
+                    HelpMarker("Hides your rank badge on the Main Menu.");
+
+                    if (ImGui::Checkbox("Hide Rank in Player Match", &snap.hidePlayerMatchRank)) optionsChanged = true;
+                    HelpMarker("Hides player rank badges on the Player Match lobby VS banner and Member List.");
+
+                    if (ImGui::Checkbox("Hide Rank in Session List", &snap.hideSessionListRank)) optionsChanged = true;
+                    HelpMarker("Hides host rank badges on the Player Match Session List browser.");
                     ImGui::Unindent(16.0f);
                 }
 
@@ -6047,7 +7581,51 @@ static void DrawOverlays() {
                 }
             }
 
-            // --- Footer (Error state & Credits) ---
+            // --- Collapsible Section 5: Updates ---
+            if (ImGui::CollapsingHeader("Updates")) {
+                UpdateInfo updSnap{};
+                {
+                    std::lock_guard<std::mutex> lock(g_updateMutex);
+                    updSnap = g_updateInfo;
+                }
+
+                ImGui::TextDisabled("Current Version: v%s", kModVersion);
+                if (kIsTestBuild) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "[TEST]");
+                    if (!snap.customUpdateUrl.empty()) {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("(Custom UpdateUrl)");
+                    }
+                }
+
+                if (ImGui::Checkbox("Check for Updates on Launch", &snap.checkForUpdatesOnLaunch)) configChanged = true;
+                HelpMarker("Automatically checks GitHub Releases on startup and opens a prompt if a newer version is available.");
+
+                if (ImGui::Checkbox("Keep Old Version Backups (.old)", &snap.keepOldBackups)) configChanged = true;
+                HelpMarker("Saves your previous .asi and .ini as Tranquility_vX.Y.Z.asi.old and Tranquility_vX.Y.Z.ini.old when updating so you can manually revert if needed. Uncheck to automatically remove old backups on next launch.");
+
+                const bool workerBusy = g_updateWorkerRunning.load(std::memory_order_relaxed);
+                ImGui::BeginDisabled(workerBusy);
+                if (ImGui::Button("Check for Updates")) {
+                    StartUpdateCheckAsync(true);
+                }
+                ImGui::EndDisabled();
+
+                if (!updSnap.statusMessage.empty()) {
+                    if (updSnap.state == UpdateState::Error) {
+                        ImGui::TextColored(ImVec4(1.0f, 0.38f, 0.38f, 1.0f), "%s", updSnap.statusMessage.c_str());
+                    }
+                    else if (updSnap.state == UpdateState::Installed || updSnap.state == UpdateState::Available) {
+                        ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.45f, 1.0f), "%s", updSnap.statusMessage.c_str());
+                    }
+                    else {
+                        ImGui::TextDisabled("%s", updSnap.statusMessage.c_str());
+                    }
+                }
+            }
+
+            // --- Footer (Error state, Credits & Version) ---
             if (resolverDone && !resolverReady) {
                 ImGui::Separator();
                 ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Error: %s", g_resolverStatus);
@@ -6071,6 +7649,24 @@ static void DrawOverlays() {
             TextLink("corkgp", "https://corkgp.carrd.co/");
             ImGui::SameLine(0.0f, 4.0f);
             ImGui::TextDisabled("(ASI Port)");
+
+            // Version number in footer (right-aligned on the same row)
+            {
+                char verText[32]{};
+                std::snprintf(verText, sizeof(verText), kIsTestBuild ? "v%s [TEST]" : "v%s", kModVersion);
+                const float verWidth = ImGui::CalcTextSize(verText).x;
+                const float targetX = ImGui::GetWindowContentRegionMax().x - verWidth;
+                if (targetX > ImGui::GetCursorPosX() + 12.0f) {
+                    ImGui::SameLine();
+                    ImGui::SetCursorPosX(targetX);
+                }
+                if (kIsTestBuild) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "%s", verText);
+                }
+                else {
+                    ImGui::TextDisabled("%s", verText);
+                }
+            }
 
             if (optionsChanged || configChanged) {
                 {
@@ -6198,6 +7794,7 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain3* swapChain, UINT syncInterval
                 const bool uiIdle =
                     !g_menuOpen.load(std::memory_order_relaxed) &&
                     !g_firstTimeSetupOpen.load(std::memory_order_relaxed) &&
+                    !g_updatePopupOpen.load(std::memory_order_relaxed) &&
                     !g_wasMenuOpen &&
                     !g_toastActive &&
                     (g_badgeExpired || !g_showStartupBadgeFast.load(std::memory_order_relaxed)) &&
@@ -6315,6 +7912,7 @@ static DWORD WINAPI MainThread(HMODULE hModule) {
     g_hModule = hModule;
     InitIniPath(hModule);
     LoadConfig();
+    CleanupStaleUpdateFilesOnLaunch();
 
     g_configSaveEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (g_configSaveEvent) {
@@ -6408,6 +8006,16 @@ static DWORD WINAPI MainThread(HMODULE hModule) {
 
     if (hInitMutex) CloseHandle(hInitMutex);
     g_resolverDone.store(true, std::memory_order_release);
+
+    // Trigger silent GitHub Releases check on launch if enabled
+    bool checkUpdatesOnLaunch = true;
+    {
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        checkUpdatesOnLaunch = g_cfg.checkForUpdatesOnLaunch;
+    }
+    if (checkUpdatesOnLaunch) {
+        StartUpdateCheckAsync(false);
+    }
 
     // Self-healing watchdog: if ProcessEvent never fired within 4s of attaching, re-sync HWND/TID & hook
     if (g_resolverReady.load(std::memory_order_acquire)) {
