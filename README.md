@@ -10,6 +10,24 @@ A standalone, client-side C++ `.asi` port of [Koenji's TK8-Tranquility](https://
 <summary><b>Screenshots (Before & After)</b></summary>
 <br>
 
+#### Main Menu
+
+| ![Loading Screen Before](assets/mainmenu_before.png) | ![Loading Screen After](assets/mainmenu_after.png) |
+| :---: | :---: |
+| **Before** | **After**<br>*(Hidden: Rank on Main Menu)* |
+
+#### Session List
+
+| ![Loading Screen Before](assets/sessionlist_before.png) | ![Loading Screen After](assets/sessionlist_after.png) |
+| :---: | :---: |
+| **Before** | **After**<br>*(Hidden: Rank in Session List)* |
+
+#### Player Match
+
+| ![Loading Screen Before](assets/playermatch_before.png) | ![Loading Screen After](assets/playermatch_after.png) |
+| :---: | :---: |
+| **Before** | **After**<br>*(Hidden: Rank in Player Match)* |
+
 #### Loading Screen (Makuai)
 
 | ![Loading Screen Before](assets/loading_before.png) | ![Loading Screen After](assets/loading_after.png) |
