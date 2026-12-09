@@ -91,7 +91,7 @@ All options can be toggled live in-game without restarting or requiring UE4SS, a
 
 * **Customizable Notifications & Shortcuts:** Includes rebindable hotkeys, an optional startup confirmation badge, and an enable/disable status overlay with adjustable duration and corner or custom draggable positioning.
 
-* **Built-In Update Checker:** Checks GitHub Releases on launch (or manually via **Check for Updates** in the **Updates** section), displays a changelog prompt when a newer version is available, and installs the updated `.asi` in place with optional `.old` backups (`Tranquility_vX.Y.Z.asi.old` and `Tranquility_vX.Y.Z.ini.old`) to apply on next game launch.
+* **Built-In Update Checker:** Checks GitHub Releases on launch (or manually via **Check for Updates** in the **Updates** section), displays a changelog prompt when a newer version is available (reopenable anytime via **View Update**), and installs the updated `.asi` in place with optional `.old` backups (`Tranquility_vX.Y.Z.asi.old` and `Tranquility_vX.Y.Z.ini.old`) to apply on next game launch.
 
 ## Default Controls
 
@@ -108,6 +108,7 @@ All options can be toggled live in-game without restarting or requiring UE4SS, a
    ```
    <SteamLibrary>\steamapps\common\TEKKEN 8\Polaris\Binaries\Win64
    ```
+
    *(If `dinput8.dll` is already used by another mod, it can be renamed to `version.dll`, `winmm.dll`, `dsound.dll`, `dxgi.dll`, `d3d12.dll`, or `xinput1_4.dll`.)*
 
 2. Download the latest `Tranquility.asi` from the **Releases** page and place it in the same `Win64` folder (or a `scripts` / `plugins` subfolder supported by Ultimate ASI Loader).
@@ -150,26 +151,6 @@ Place the following libraries in your project's include/library paths:
 
 4. **Tekken 8 `CppSDK`** — Generate via Dumper-7 and place at `CppSDK/SDK/` (`Engine_classes.hpp`, `UMG_classes.hpp`, `Basic.cpp`, and `CoreUObject_functions.cpp` if required by your Dumper-7 build)
 
-## Building from Source
-
-### Prerequisites
-
-* [**Visual Studio 2022 or newer**](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload (`v143` toolset, Windows 10/11 SDK, **C++20** or newer — includes standard Windows SDK import libraries such as `d3d12.lib`, `dxgi.lib`, and `winhttp.lib`, which are linked automatically via `#pragma comment(lib, ...)`)
-
-* [**Dumper-7**](https://github.com/Encryqed/Dumper-7) (to generate your own `CppSDK` headers for Tekken 8)
-
-### Required Third-Party Dependencies
-
-Place the following libraries in your project's include/library paths:
-
-1. [**MinHook**](https://github.com/TsudaKageyu/minhook) — API hooking (`MinHook.h` + compiled `.lib`)
-
-2. [**kiero**](https://github.com/Rebzzel/kiero) — DirectX 12 swapchain/command queue hooking (`kiero.h`, `kiero.cpp` with `KIERO_INCLUDE_D3D12` enabled)
-
-3. [**Dear ImGui**](https://github.com/ocornut/imgui) — Overlay UI (`imgui.h`, `imgui*.cpp`, `backends/imgui_impl_win32.*`, `backends/imgui_impl_dx12.*`)
-
-4. **Tekken 8 `CppSDK`** — Generate via Dumper-7 and place at `CppSDK/SDK/` (`Engine_classes.hpp`, `UMG_classes.hpp`, `Basic.cpp`, and `CoreUObject_functions.cpp` if required by your Dumper-7 build)
-
 ### Build Steps
 
 1. Create a new **Dynamic-Link Library (DLL)** project in **Visual Studio 2022 or newer** and add `dllmain.cpp` along with the required dependency source files (`kiero.cpp`, ImGui `.cpp` files, and `CppSDK/SDK/Basic.cpp`).
@@ -187,7 +168,7 @@ Place the following libraries in your project's include/library paths:
 ## Other Tekken 8 ASI Mods
 
 * [**Tekken 8 Custom Player Title (ASI)**](https://github.com/corkgp/TK8-CustomTitle-ASI) — Customize P1 and P2 player titles in real time with up to 32 saved presets.
-* [**Tekken 8 HUD Disabler (ASI)**](https://github.com/corkgp/TK8-HudDisabler-ASI) — Hide or toggle individual Battle HUD, Replay, Loading Screen, and Character Select UI elements and announcer lines.
+* [**Tekken 8 HUD Disabler (ASI)**](https://github.com/corkgp/TK8-HudDisabler-ASI) — Hide or toggle individual Battle HUD, Replay, Loading Screen, Character Select, and Post-Match UI elements and announcer lines.
 
 ## Credits
 
