@@ -9,11 +9,13 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <mutex>
+#include <new>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -37,7 +39,7 @@
 // ------------------------- Mod Metadata -------------------------
 
 static constexpr const char* kModName = "Tranquility";
-static constexpr const char* kModVersion = "1.1.0"; // Update this for each release
+static constexpr const char* kModVersion = "1.1.1"; // Update this for each release
 static constexpr bool kIsTestBuild = false;         // Set to true for internal test builds, false for public release
 static constexpr const char* kDefaultUpdateApiUrl = "https://api.github.com/repos/corkgp/TK8-Tranquility-ASI/releases/latest";
 static constexpr const char* kDefaultReleasePageUrl = "https://github.com/corkgp/TK8-Tranquility-ASI/releases/latest";
@@ -156,17 +158,17 @@ struct TranquilityConfig {
     // In-game update checker
     bool checkForUpdatesOnLaunch = true;
     bool keepOldBackups = true;
-    std::string customUpdateUrl; // Optional [Updates] UpdateUrl= override for local testing
+    std::string customUpdateUrl; // Optional [Updates] UpdateUrl= override for local testing (kIsTestBuild only)
 };
 
-static HMODULE g_hModule = nullptr;
-static std::string g_iniPath;
 static std::wstring g_modulePathW;
 static std::wstring g_iniPathW;
 static std::mutex g_cfgMutex;
+static std::mutex g_diskWriteMutex;
 static TranquilityConfig g_cfg;
 static TranquilityConfig g_appliedCfg;
 static bool g_appliedEnabled = false;
+static uint32_t g_everHidFlags = 0;
 
 static std::mutex g_charCodesMutex;
 static std::unordered_map<std::string, std::string> g_charCodes;
@@ -193,10 +195,9 @@ static std::atomic<ULONGLONG> g_rescanFeedbackUntilTick{ 0 };
 
 static std::atomic<void*> g_peHookAddr{ nullptr };
 static std::atomic<bool> g_peIsHost{ false };
-static std::atomic<uint64_t> g_peAnyThreadHits{ 0 };
-static std::atomic<uint64_t> g_peGameThreadHits{ 0 };
-static std::atomic<bool> g_peRecoverRequested{ false };
+static std::atomic<bool> g_peGameThreadSeen{ false };
 static std::atomic<bool> g_peRecoverRunning{ false };
+static std::atomic<bool> g_shuttingDown{ false };
 
 static void TriggerProcessEventRecoveryAsync();
 
@@ -209,19 +210,53 @@ static std::atomic<bool> g_configDirty{ false };
 static std::atomic<bool> g_menuOpen{ false };
 static std::atomic<bool> g_firstTimeSetupOpen{ false };
 static std::atomic<int> g_rebindTarget{ static_cast<int>(RebindTarget::None) };
+
 static std::atomic<DWORD> g_gameThreadId{ 0 };
 static std::atomic<HWND> g_unrealHwnd{ nullptr };
 static std::atomic<uint64_t> g_statusToastSeq{ 0 };
 static std::atomic<bool> g_showStartupBadgeFast{ true };
+static std::atomic<uint64_t> g_cfgVersion{ 1 };
+static std::atomic<uint64_t> g_menuBindPacked{ 0 };
+static std::atomic<uint64_t> g_toggleBindPacked{ 0 };
+static std::atomic<bool> g_enableToggleKeybindFast{ true };
 
 static uint32_t g_lastSharedHudFlags = SHF_None;
 static ULONGLONG g_lastHudFlagCheckTick = 0;
+
+static inline uint64_t PackKeyBind(const KeyBind& kb) {
+    return static_cast<uint64_t>(static_cast<uint32_t>(kb.vk)) |
+        (static_cast<uint64_t>(kb.mods) << 32);
+}
+
+static inline int UnpackKeyBindVk(uint64_t packed) {
+    return static_cast<int>(static_cast<uint32_t>(packed & 0xFFFFFFFFULL));
+}
+
+static inline uint32_t UnpackKeyBindMods(uint64_t packed) {
+    return static_cast<uint32_t>(packed >> 32);
+}
+
+static void SyncFastConfigAtomicsLocked(const TranquilityConfig& cfg) {
+    g_showStartupBadgeFast.store(cfg.showStartupBadge, std::memory_order_relaxed);
+    g_menuBindPacked.store(PackKeyBind(cfg.menuBind), std::memory_order_relaxed);
+    g_toggleBindPacked.store(PackKeyBind(cfg.toggleModBind), std::memory_order_relaxed);
+    g_enableToggleKeybindFast.store(cfg.enableToggleKeybind, std::memory_order_relaxed);
+    g_cfgVersion.fetch_add(1, std::memory_order_release);
+}
+
+static inline void SyncFastConfigAtomicsLocked() {
+    SyncFastConfigAtomicsLocked(g_cfg);
+}
 
 static inline uint32_t GetSharedHudFlagsFast() {
     HWND hwnd = g_unrealHwnd.load(std::memory_order_relaxed);
     if (!hwnd) return SHF_None;
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GetPropW(hwnd, kHudFlagsPropName)));
 }
+
+static std::mutex g_tranqFlagsMutex;
+static uint32_t g_lastPublishedTranqFlags = UINT32_MAX;
+static HWND g_lastPublishedTranqHwnd = nullptr;
 
 static void PublishSharedTranqFlags(const TranquilityConfig& cfg, bool enabled) {
     HWND hwnd = g_unrealHwnd.load(std::memory_order_relaxed);
@@ -232,6 +267,12 @@ static void PublishSharedTranqFlags(const TranquilityConfig& cfg, bool enabled) 
         if (cfg.targetPlayer == 1 || cfg.targetPlayer == 3) flags |= STF_HideNameL;
         if (cfg.targetPlayer == 2 || cfg.targetPlayer == 3) flags |= STF_HideNameR;
     }
+
+    std::lock_guard<std::mutex> lock(g_tranqFlagsMutex);
+    if (g_lastPublishedTranqFlags == flags && g_lastPublishedTranqHwnd == hwnd) return;
+    g_lastPublishedTranqFlags = flags;
+    g_lastPublishedTranqHwnd = hwnd;
+
     if (flags == STF_None) {
         RemovePropW(hwnd, kTranqFlagsPropName);
     }
@@ -262,7 +303,10 @@ enum HideFastFlags : uint32_t {
     HF_ProgressBar = 1u << 17,
     HF_MainMenuRank = 1u << 18,
     HF_PlayerMatchRank = 1u << 19,
-    HF_SessionListRank = 1u << 20
+    HF_SessionListRank = 1u << 20,
+    HF_TopStatsL = 1u << 21,
+    HF_TopStatsR = 1u << 22,
+    HF_RankPrompts = 1u << 23
 };
 
 static std::atomic<uint32_t> g_hideFlagsFast{ HF_None };
@@ -275,6 +319,8 @@ static void SyncHideFlagsFast(const TranquilityConfig& cfg, bool enabled) {
         if (cfg.hideWinStreaks && (cfg.targetWins == 2 || cfg.targetWins == 3))      flags |= HF_WinsR;
         if (cfg.hideTekkenPower && (cfg.targetPower == 1 || cfg.targetPower == 3))   flags |= HF_PowerL;
         if (cfg.hideTekkenPower && (cfg.targetPower == 2 || cfg.targetPower == 3))   flags |= HF_PowerR;
+        if (cfg.hideTopStats && (cfg.targetTopStats == 1 || cfg.targetTopStats == 3)) flags |= HF_TopStatsL;
+        if (cfg.hideTopStats && (cfg.targetTopStats == 2 || cfg.targetTopStats == 3)) flags |= HF_TopStatsR;
         if (cfg.hidePlayerRanks && (cfg.targetRanks == 1 || cfg.targetRanks == 3))   flags |= HF_RanksL;
         if (cfg.hidePlayerRanks && (cfg.targetRanks == 2 || cfg.targetRanks == 3))   flags |= HF_RanksR;
         if (cfg.hidePlayerRanks && cfg.hideMainMenuRank)                             flags |= HF_MainMenuRank;
@@ -288,6 +334,7 @@ static void SyncHideFlagsFast(const TranquilityConfig& cfg, bool enabled) {
         if (cfg.hidePlayerNames && (cfg.targetPlayer == 2 || cfg.targetPlayer == 3)) flags |= (HF_GhostR | HF_HideNameR);
         if (cfg.hideProgressBar)                                                     flags |= HF_ProgressBar;
         if (cfg.hideRankPromotions)                                                  flags |= HF_RankPromotions;
+        if (cfg.hideRankPrompts)                                                     flags |= HF_RankPrompts;
         if (cfg.hideRankPoints)                                                      flags |= HF_RankPoints;
         if (cfg.hideInitialRankPopup)                                                flags |= HF_InitialRank;
     }
@@ -314,26 +361,28 @@ static HANDLE g_setupSlotHandle = nullptr;
 static int g_setupSlotIndex = -1;
 static HANDLE g_updateSlotHandle = nullptr;
 static int g_updateSlotIndex = -1;
+static std::mutex g_rebindMutex;
 static HANDLE g_rebindLockHandle = nullptr;
 
 static bool g_wasMenuOpen = false;
+static bool g_wasSetupOpen = false;
+static bool g_wasUpdatePopupOpen = false;
 static bool g_applyBadgeCustomPosOnce = true;
 static bool g_badgePosDirty = false;
 static bool g_applyToastCustomPosOnce = true;
 static bool g_toastPosDirty = false;
 
-static float ClampFloat(float val, float lo, float hi) {
-    if (val < lo) return lo;
-    if (val > hi) return hi;
-    return val;
+static std::string TrimWhitespace(const char* raw) {
+    if (!raw) return {};
+    size_t start = 0;
+    size_t end = std::strlen(raw);
+    while (start < end && std::isspace(static_cast<unsigned char>(raw[start]))) ++start;
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) --end;
+    return std::string(raw + start, end - start);
 }
 
 static std::string TrimString(const std::string& s) {
-    size_t start = 0;
-    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
-    size_t end = s.size();
-    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
-    return s.substr(start, end - start);
+    return TrimWhitespace(s.c_str());
 }
 
 static std::string ToLowerAscii(std::string s) {
@@ -352,6 +401,40 @@ static std::string ToUpperAscii(std::string s) {
         }
     }
     return s;
+}
+
+static std::wstring Utf8ToWide(const char* s) {
+    if (!s || !*s) return {};
+    const int len = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (len <= 1) return {};
+    std::wstring out(static_cast<size_t>(len - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), len);
+    return out;
+}
+
+static std::wstring Utf8ToWide(const std::string& s) {
+    return Utf8ToWide(s.c_str());
+}
+
+static std::string WideToUtf8(const wchar_t* s, int len = -1) {
+    if (!s || (len == 0) || (len < 0 && !*s)) return {};
+    const int outLen = WideCharToMultiByte(CP_UTF8, 0, s, len, nullptr, 0, nullptr, nullptr);
+    if (outLen <= 0) return {};
+    const size_t resultLen = (len < 0) ? static_cast<size_t>(outLen - 1) : static_cast<size_t>(outLen);
+    std::string out(resultLen, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s, len, out.data(), outLen, nullptr, nullptr);
+    return out;
+}
+
+static std::string WideToUtf8(const std::wstring& s) {
+    if (s.empty()) return {};
+    return WideToUtf8(s.c_str(), static_cast<int>(s.size()));
+}
+
+static bool IsHttpOrHttpsUrl(const std::string& url, bool allowHttp = true) {
+    if (url.size() >= 8 && ToLowerAscii(url.substr(0, 8)) == "https://") return true;
+    if (allowHttp && url.size() >= 7 && ToLowerAscii(url.substr(0, 7)) == "http://") return true;
+    return false;
 }
 
 static void ReleaseSlotHandle(HANDLE& handle, int& slotIndex, int& slotCorner) {
@@ -393,96 +476,67 @@ static int AcquireSlotHandle(int corner, HANDLE& handle, int& slotIndex, int& sl
     return 0;
 }
 
-static void ReleaseBadgeSlot() {
-    ReleaseSlotHandle(g_badgeSlotHandle, g_badgeSlotIndex, g_badgeSlotCorner);
-}
+static void ReleaseBadgeSlot() { ReleaseSlotHandle(g_badgeSlotHandle, g_badgeSlotIndex, g_badgeSlotCorner); }
+static int AcquireBadgeSlot(int corner) { return AcquireSlotHandle(corner, g_badgeSlotHandle, g_badgeSlotIndex, g_badgeSlotCorner); }
+static void ReleaseToastSlot() { ReleaseSlotHandle(g_toastSlotHandle, g_toastSlotIndex, g_toastSlotCorner); }
+static int AcquireToastSlot(int corner) { return AcquireSlotHandle(corner, g_toastSlotHandle, g_toastSlotIndex, g_toastSlotCorner); }
 
-static int AcquireBadgeSlot(int corner) {
-    return AcquireSlotHandle(corner, g_badgeSlotHandle, g_badgeSlotIndex, g_badgeSlotCorner);
-}
-
-static void ReleaseToastSlot() {
-    ReleaseSlotHandle(g_toastSlotHandle, g_toastSlotIndex, g_toastSlotCorner);
-}
-
-static int AcquireToastSlot(int corner) {
-    return AcquireSlotHandle(corner, g_toastSlotHandle, g_toastSlotIndex, g_toastSlotCorner);
-}
-
-static void ReleaseSetupSlot() {
-    if (g_setupSlotHandle) {
-        CloseHandle(g_setupSlotHandle);
-        g_setupSlotHandle = nullptr;
+static void ReleaseNamedSlot(HANDLE& handle, int& slotIndex) {
+    if (handle) {
+        CloseHandle(handle);
+        handle = nullptr;
     }
-    g_setupSlotIndex = -1;
+    slotIndex = -1;
 }
 
-static int AcquireSetupSlot() {
-    if (g_setupSlotHandle && g_setupSlotIndex >= 0) {
-        return g_setupSlotIndex;
+static int AcquireNamedSlot(const wchar_t* prefix, HANDLE& handle, int& slotIndex) {
+    if (handle && slotIndex >= 0) {
+        return slotIndex;
     }
     const DWORD pid = GetCurrentProcessId();
     for (int slot = 0; slot < 16; ++slot) {
         wchar_t evName[128]{};
         std::swprintf(evName, sizeof(evName) / sizeof(evName[0]),
-            L"Local\\TK8_ASI_SetupSlot_%lu_%d", pid, slot);
+            L"Local\\%ls_%lu_%d", prefix, pid, slot);
 
         SetLastError(0);
         HANDLE h = CreateEventW(nullptr, TRUE, FALSE, evName);
         if (h) {
             if (GetLastError() != ERROR_ALREADY_EXISTS) {
-                g_setupSlotHandle = h;
-                g_setupSlotIndex = slot;
+                handle = h;
+                slotIndex = slot;
                 return slot;
             }
             CloseHandle(h);
         }
     }
-    g_setupSlotIndex = 0;
+    slotIndex = 0;
     return 0;
 }
 
-static void ReleaseUpdateSlot() {
-    if (g_updateSlotHandle) {
-        CloseHandle(g_updateSlotHandle);
-        g_updateSlotHandle = nullptr;
-    }
-    g_updateSlotIndex = -1;
-}
-
-static int AcquireUpdateSlot() {
-    if (g_updateSlotHandle && g_updateSlotIndex >= 0) {
-        return g_updateSlotIndex;
-    }
-    const DWORD pid = GetCurrentProcessId();
-    for (int slot = 0; slot < 16; ++slot) {
-        wchar_t evName[128]{};
-        std::swprintf(evName, sizeof(evName) / sizeof(evName[0]),
-            L"Local\\TK8_ASI_UpdateSlot_%lu_%d", pid, slot);
-
-        SetLastError(0);
-        HANDLE h = CreateEventW(nullptr, TRUE, FALSE, evName);
-        if (h) {
-            if (GetLastError() != ERROR_ALREADY_EXISTS) {
-                g_updateSlotHandle = h;
-                g_updateSlotIndex = slot;
-                return slot;
-            }
-            CloseHandle(h);
-        }
-    }
-    g_updateSlotIndex = 0;
-    return 0;
-}
+static void ReleaseSetupSlot() { ReleaseNamedSlot(g_setupSlotHandle, g_setupSlotIndex); }
+static int AcquireSetupSlot() { return AcquireNamedSlot(L"TK8_ASI_SetupSlot", g_setupSlotHandle, g_setupSlotIndex); }
+static void ReleaseUpdateSlot() { ReleaseNamedSlot(g_updateSlotHandle, g_updateSlotIndex); }
+static int AcquireUpdateSlot() { return AcquireNamedSlot(L"TK8_ASI_UpdateSlot", g_updateSlotHandle, g_updateSlotIndex); }
 
 static void SetRebindTarget(RebindTarget target) {
-    g_rebindTarget.store(static_cast<int>(target), std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_rebindMutex);
+    g_rebindTarget.store(static_cast<int>(target), std::memory_order_release);
     if (target != RebindTarget::None) {
         if (!g_rebindLockHandle) {
             wchar_t evName[96]{};
             std::swprintf(evName, sizeof(evName) / sizeof(evName[0]),
                 L"Local\\TK8_ASI_Rebinding_%lu", GetCurrentProcessId());
-            g_rebindLockHandle = CreateEventW(nullptr, TRUE, FALSE, evName);
+            SetLastError(0);
+            HANDLE h = CreateEventW(nullptr, TRUE, FALSE, evName);
+            if (h) {
+                if (GetLastError() != ERROR_ALREADY_EXISTS) {
+                    g_rebindLockHandle = h;
+                }
+                else {
+                    CloseHandle(h);
+                }
+            }
         }
     }
     else if (g_rebindLockHandle) {
@@ -492,7 +546,10 @@ static void SetRebindTarget(RebindTarget target) {
 }
 
 static bool IsAnotherModRebinding() {
-    if (g_rebindLockHandle) return false;
+    {
+        std::lock_guard<std::mutex> lock(g_rebindMutex);
+        if (g_rebindLockHandle) return false;
+    }
     wchar_t evName[96]{};
     std::swprintf(evName, sizeof(evName) / sizeof(evName[0]),
         L"Local\\TK8_ASI_Rebinding_%lu", GetCurrentProcessId());
@@ -510,14 +567,17 @@ static bool IsModifierKey(WPARAM vk) {
         vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU;
 }
 
-static uint32_t GetCurrentModifiers() {
+static uint32_t GetCurrentModifiers(bool useMessageQueueState = false) {
+    auto isDown = [useMessageQueueState](int vk) -> bool {
+        return ((useMessageQueueState ? GetKeyState(vk) : GetAsyncKeyState(vk)) & 0x8000) != 0;
+        };
     uint32_t m = MOD_NONE;
-    if (GetAsyncKeyState(VK_LCONTROL) & 0x8000) m |= MOD_LCTRL;
-    if (GetAsyncKeyState(VK_RCONTROL) & 0x8000) m |= MOD_RCTRL;
-    if (GetAsyncKeyState(VK_LSHIFT) & 0x8000) m |= MOD_LSHIFT;
-    if (GetAsyncKeyState(VK_RSHIFT) & 0x8000) m |= MOD_RSHIFT;
-    if (GetAsyncKeyState(VK_LMENU) & 0x8000) m |= MOD_LALT;
-    if (GetAsyncKeyState(VK_RMENU) & 0x8000) m |= MOD_RALT;
+    if (isDown(VK_LCONTROL)) m |= MOD_LCTRL;
+    if (isDown(VK_RCONTROL)) m |= MOD_RCTRL;
+    if (isDown(VK_LSHIFT))   m |= MOD_LSHIFT;
+    if (isDown(VK_RSHIFT))   m |= MOD_RSHIFT;
+    if (isDown(VK_LMENU))    m |= MOD_LALT;
+    if (isDown(VK_RMENU))    m |= MOD_RALT;
     return m;
 }
 
@@ -589,7 +649,7 @@ static std::string LookupCharacterName(const std::string& code) {
     std::lock_guard<std::mutex> lock(g_charCodesMutex);
     const auto it = g_charCodes.find(key);
     if (it != g_charCodes.end()) {
-        return ToUpperAscii(it->second);
+        return it->second; // Stored already uppercased
     }
     return "???";
 }
@@ -606,36 +666,43 @@ static std::string LookupCharacterTextId(const std::string& code) {
 }
 
 static void InitIniPath(HMODULE mod) {
-    wchar_t wpath[MAX_PATH]{};
-    GetModuleFileNameW(mod, wpath, MAX_PATH);
-    g_modulePathW = wpath;
-    std::wstring wbase(wpath);
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            g_modulePathW.clear();
+            g_iniPathW.clear();
+            return;
+        }
+        if (len < buf.size() - 1) {
+            buf.resize(len);
+            break;
+        }
+        if (buf.size() >= 32768) {
+            buf.resize(len);
+            break;
+        }
+        buf.resize(buf.size() * 2);
+    }
+
+    g_modulePathW = buf;
+    std::wstring wbase = buf;
     const size_t wdot = wbase.find_last_of(L'.');
     const size_t wslash = wbase.find_last_of(L"\\/");
     if (wdot != std::wstring::npos && (wslash == std::wstring::npos || wdot > wslash)) {
         wbase.resize(wdot);
     }
     g_iniPathW = wbase + L".ini";
-
-    char path[MAX_PATH]{};
-    GetModuleFileNameA(mod, path, MAX_PATH);
-    std::string base(path);
-    const size_t dot = base.find_last_of('.');
-    const size_t slash = base.find_last_of("\\/");
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
-        base.resize(dot);
-    }
-    g_iniPath = base + ".ini";
 }
 
 static void LoadConfig() {
-    if (g_iniPath.empty()) return;
-    const char* p = g_iniPath.c_str();
+    if (g_iniPathW.empty()) return;
+    const wchar_t* p = g_iniPathW.c_str();
     std::lock_guard<std::mutex> lock(g_cfgMutex);
 
-    const int cfgFlag = GetPrivateProfileIntA("Settings", "KeybindsConfigured", -1, p);
-    const int savedToggleKey = GetPrivateProfileIntA("Settings", "ToggleModKey", -1, p);
-    const int savedMenuKey = GetPrivateProfileIntA("Settings", "MenuKey", -1, p);
+    const int cfgFlag = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"KeybindsConfigured", -1, p));
+    const int savedToggleKey = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"ToggleModKey", -1, p));
+    const int savedMenuKey = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"MenuKey", -1, p));
 
     if (cfgFlag == 1) {
         g_cfg.keybindsConfigured = true;
@@ -648,168 +715,216 @@ static void LoadConfig() {
     }
 
     g_cfg.toggleModBind.vk = (savedToggleKey != -1) ? savedToggleKey : VK_F7;
-    g_cfg.toggleModBind.mods = static_cast<uint32_t>(GetPrivateProfileIntA("Settings", "ToggleModMods", 0, p));
+    g_cfg.toggleModBind.mods = static_cast<uint32_t>(GetPrivateProfileIntW(L"Settings", L"ToggleModMods", 0, p));
     g_cfg.menuBind.vk = (savedMenuKey != -1) ? savedMenuKey : VK_F7;
     g_cfg.menuBind.mods = static_cast<uint32_t>(
-        GetPrivateProfileIntA("Settings", "MenuMods", (savedMenuKey == -1) ? static_cast<int>(MOD_LCTRL) : 0, p)
+        GetPrivateProfileIntW(L"Settings", L"MenuMods", (savedMenuKey == -1) ? static_cast<int>(MOD_LCTRL) : 0, p)
         );
-    g_cfg.enableToggleKeybind = GetPrivateProfileIntA("Settings", "EnableToggleKeybind", 1, p) != 0;
-    g_cfg.enableOnLaunch = GetPrivateProfileIntA("Settings", "EnableOnLaunch", 1, p) != 0;
+    g_cfg.enableToggleKeybind = GetPrivateProfileIntW(L"Settings", L"EnableToggleKeybind", 1, p) != 0;
+    g_cfg.enableOnLaunch = GetPrivateProfileIntW(L"Settings", L"EnableOnLaunch", 1, p) != 0;
 
-    g_cfg.hidePlayerNames = GetPrivateProfileIntA("Settings", "HidePlayerNames", 0, p) != 0;
-    g_cfg.targetPlayer = GetPrivateProfileIntA("Settings", "TargetPlayer", 3, p);
-    g_cfg.hidePlayerRanks = GetPrivateProfileIntA("Settings", "HidePlayerRanks", 1, p) != 0;
-    g_cfg.targetRanks = GetPrivateProfileIntA("Settings", "TargetRanks", 3, p);
-    g_cfg.hideMainMenuRank = GetPrivateProfileIntA("Settings", "HideMainMenuRank", 1, p) != 0;
-    g_cfg.hidePlayerMatchRank = GetPrivateProfileIntA("Settings", "HidePlayerMatchRank", 1, p) != 0;
-    g_cfg.hideSessionListRank = GetPrivateProfileIntA("Settings", "HideSessionListRank", 1, p) != 0;
-    g_cfg.hideRankChanceHud = GetPrivateProfileIntA("Settings", "HideRankChanceHud", 0, p) != 0;
-    g_cfg.targetRankChanceHud = GetPrivateProfileIntA("Settings", "TargetRankChanceHud", 3, p);
-    g_cfg.hidePlayerPanels = GetPrivateProfileIntA("Settings", "HidePlayerPanels", 1, p) != 0;
-    g_cfg.targetPanel = GetPrivateProfileIntA("Settings", "TargetPanel", 3, p);
-    g_cfg.panelOffset = GetPrivateProfileIntA("Settings", "PanelOffset", kDefaultPanelOffset, p);
-    g_cfg.hideTekkenPower = GetPrivateProfileIntA("Settings", "HideTekkenPower", 1, p) != 0;
-    g_cfg.targetPower = GetPrivateProfileIntA("Settings", "TargetPower", 3, p);
-    g_cfg.hideWinStreaks = GetPrivateProfileIntA("Settings", "HideWinStreaks", 1, p) != 0;
-    g_cfg.targetWins = GetPrivateProfileIntA("Settings", "TargetWins", 3, p);
-    g_cfg.hideTopStats = GetPrivateProfileIntA("Settings", "HideTopStats", 1, p) != 0;
-    g_cfg.targetTopStats = GetPrivateProfileIntA("Settings", "TargetTopStats", 3, p);
-    g_cfg.hideProgressBar = GetPrivateProfileIntA("Settings", "HideProgressBar", 1, p) != 0;
-    g_cfg.hideRankPromotions = GetPrivateProfileIntA("Settings", "HideRankPromotions", 1, p) != 0;
-    g_cfg.hideRankPrompts = GetPrivateProfileIntA("Settings", "HideRankPrompts", 1, p) != 0;
-    g_cfg.hideRankPoints = GetPrivateProfileIntA("Settings", "HideRankPoints", 1, p) != 0;
-    g_cfg.hideInitialRankPopup = GetPrivateProfileIntA("Settings", "HideInitialRankPopup", 1, p) != 0;
+    g_cfg.hidePlayerNames = GetPrivateProfileIntW(L"Settings", L"HidePlayerNames", 0, p) != 0;
+    g_cfg.targetPlayer = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"TargetPlayer", 3, p));
+    g_cfg.hidePlayerRanks = GetPrivateProfileIntW(L"Settings", L"HidePlayerRanks", 1, p) != 0;
+    g_cfg.targetRanks = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"TargetRanks", 3, p));
+    g_cfg.hideMainMenuRank = GetPrivateProfileIntW(L"Settings", L"HideMainMenuRank", 1, p) != 0;
+    g_cfg.hidePlayerMatchRank = GetPrivateProfileIntW(L"Settings", L"HidePlayerMatchRank", 1, p) != 0;
+    g_cfg.hideSessionListRank = GetPrivateProfileIntW(L"Settings", L"HideSessionListRank", 1, p) != 0;
+    g_cfg.hideRankChanceHud = GetPrivateProfileIntW(L"Settings", L"HideRankChanceHud", 0, p) != 0;
+    g_cfg.targetRankChanceHud = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"TargetRankChanceHud", 3, p));
+    g_cfg.hidePlayerPanels = GetPrivateProfileIntW(L"Settings", L"HidePlayerPanels", 1, p) != 0;
+    g_cfg.targetPanel = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"TargetPanel", 3, p));
+    g_cfg.panelOffset = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"PanelOffset", kDefaultPanelOffset, p));
+    g_cfg.hideTekkenPower = GetPrivateProfileIntW(L"Settings", L"HideTekkenPower", 1, p) != 0;
+    g_cfg.targetPower = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"TargetPower", 3, p));
+    g_cfg.hideWinStreaks = GetPrivateProfileIntW(L"Settings", L"HideWinStreaks", 1, p) != 0;
+    g_cfg.targetWins = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"TargetWins", 3, p));
+    g_cfg.hideTopStats = GetPrivateProfileIntW(L"Settings", L"HideTopStats", 1, p) != 0;
+    g_cfg.targetTopStats = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"TargetTopStats", 3, p));
+    g_cfg.hideProgressBar = GetPrivateProfileIntW(L"Settings", L"HideProgressBar", 1, p) != 0;
+    g_cfg.hideRankPromotions = GetPrivateProfileIntW(L"Settings", L"HideRankPromotions", 1, p) != 0;
+    g_cfg.hideRankPrompts = GetPrivateProfileIntW(L"Settings", L"HideRankPrompts", 1, p) != 0;
+    g_cfg.hideRankPoints = GetPrivateProfileIntW(L"Settings", L"HideRankPoints", 1, p) != 0;
+    g_cfg.hideInitialRankPopup = GetPrivateProfileIntW(L"Settings", L"HideInitialRankPopup", 1, p) != 0;
 
-    g_cfg.showStartupBadge = GetPrivateProfileIntA("Settings", "ShowStartupBadge", 1, p) != 0;
-    g_cfg.startupBadgeSeconds = GetPrivateProfileIntA("Settings", "StartupBadgeSeconds", 5, p);
-    g_cfg.badgeAnchor = GetPrivateProfileIntA("Settings", "BadgeAnchor", static_cast<int>(BadgeAnchor::BottomLeft), p);
-    g_cfg.badgeCustomX = GetPrivateProfileIntA("Settings", "BadgePosX", -1, p);
-    g_cfg.badgeCustomY = GetPrivateProfileIntA("Settings", "BadgePosY", -1, p);
+    g_cfg.showStartupBadge = GetPrivateProfileIntW(L"Settings", L"ShowStartupBadge", 1, p) != 0;
+    g_cfg.startupBadgeSeconds = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"StartupBadgeSeconds", 5, p));
+    g_cfg.badgeAnchor = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"BadgeAnchor", static_cast<int>(BadgeAnchor::BottomLeft), p));
+    g_cfg.badgeCustomX = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"BadgePosX", -1, p));
+    g_cfg.badgeCustomY = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"BadgePosY", -1, p));
 
-    g_cfg.showStatusToast = GetPrivateProfileIntA("Settings", "ShowStatusToast", 1, p) != 0;
-    g_cfg.statusToastSeconds = GetPrivateProfileIntA("Settings", "StatusToastSeconds", 3, p);
-    g_cfg.statusToastAnchor = GetPrivateProfileIntA("Settings", "StatusToastAnchor", static_cast<int>(StatusToastAnchor::SameAsStartupBadge), p);
-    g_cfg.statusToastCustomX = GetPrivateProfileIntA("Settings", "StatusToastPosX", -1, p);
-    g_cfg.statusToastCustomY = GetPrivateProfileIntA("Settings", "StatusToastPosY", -1, p);
+    g_cfg.showStatusToast = GetPrivateProfileIntW(L"Settings", L"ShowStatusToast", 1, p) != 0;
+    g_cfg.statusToastSeconds = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"StatusToastSeconds", 3, p));
+    g_cfg.statusToastAnchor = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"StatusToastAnchor", static_cast<int>(StatusToastAnchor::SameAsStartupBadge), p));
+    g_cfg.statusToastCustomX = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"StatusToastPosX", -1, p));
+    g_cfg.statusToastCustomY = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"StatusToastPosY", -1, p));
 
-    g_cfg.checkForUpdatesOnLaunch = GetPrivateProfileIntA("Settings", "CheckForUpdatesOnLaunch", 1, p) != 0;
-    g_cfg.keepOldBackups = GetPrivateProfileIntA("Settings", "KeepOldBackups", 1, p) != 0;
-    char customUrlBuf[512]{};
-    GetPrivateProfileStringA("Updates", "UpdateUrl", "", customUrlBuf, sizeof(customUrlBuf), p);
-    g_cfg.customUpdateUrl = TrimString(customUrlBuf);
+    g_cfg.checkForUpdatesOnLaunch = GetPrivateProfileIntW(L"Settings", L"CheckForUpdatesOnLaunch", 1, p) != 0;
+    g_cfg.keepOldBackups = GetPrivateProfileIntW(L"Settings", L"KeepOldBackups", 1, p) != 0;
+    wchar_t customUrlBuf[512]{};
+    GetPrivateProfileStringW(L"Updates", L"UpdateUrl", L"", customUrlBuf, 512, p);
+    g_cfg.customUpdateUrl = TrimWhitespace(WideToUtf8(customUrlBuf).c_str());
 
-    if (g_cfg.targetPlayer < 1 || g_cfg.targetPlayer > 3) g_cfg.targetPlayer = 3;
-    if (g_cfg.targetRanks < 1 || g_cfg.targetRanks > 3) g_cfg.targetRanks = 3;
-    if (g_cfg.targetRankChanceHud < 1 || g_cfg.targetRankChanceHud > 3) g_cfg.targetRankChanceHud = 3;
-    if (g_cfg.targetPanel < 1 || g_cfg.targetPanel > 3) g_cfg.targetPanel = 3;
-    if (g_cfg.targetPower < 1 || g_cfg.targetPower > 3) g_cfg.targetPower = 3;
-    if (g_cfg.targetWins < 1 || g_cfg.targetWins > 3) g_cfg.targetWins = 3;
-    if (g_cfg.targetTopStats < 1 || g_cfg.targetTopStats > 3) g_cfg.targetTopStats = 3;
-    if (g_cfg.panelOffset < 0) g_cfg.panelOffset = 0;
-    if (g_cfg.panelOffset > 625) g_cfg.panelOffset = 625;
-    if (g_cfg.startupBadgeSeconds < 1) g_cfg.startupBadgeSeconds = 1;
-    if (g_cfg.startupBadgeSeconds > 15) g_cfg.startupBadgeSeconds = 15;
+    auto clampTarget = [](int& v) { if (v < 1 || v > 3) v = 3; };
+    clampTarget(g_cfg.targetPlayer);
+    clampTarget(g_cfg.targetRanks);
+    clampTarget(g_cfg.targetRankChanceHud);
+    clampTarget(g_cfg.targetPanel);
+    clampTarget(g_cfg.targetPower);
+    clampTarget(g_cfg.targetWins);
+    clampTarget(g_cfg.targetTopStats);
+    g_cfg.panelOffset = std::clamp(g_cfg.panelOffset, 0, 625);
+    g_cfg.startupBadgeSeconds = std::clamp(g_cfg.startupBadgeSeconds, 1, 15);
     if (g_cfg.badgeAnchor < 0 || g_cfg.badgeAnchor > static_cast<int>(BadgeAnchor::Custom)) {
         g_cfg.badgeAnchor = static_cast<int>(BadgeAnchor::BottomLeft);
     }
-    if (g_cfg.statusToastSeconds < 1) g_cfg.statusToastSeconds = 1;
-    if (g_cfg.statusToastSeconds > 15) g_cfg.statusToastSeconds = 15;
+    g_cfg.statusToastSeconds = std::clamp(g_cfg.statusToastSeconds, 1, 15);
     if (g_cfg.statusToastAnchor < 0 || g_cfg.statusToastAnchor > static_cast<int>(StatusToastAnchor::Custom)) {
         g_cfg.statusToastAnchor = static_cast<int>(StatusToastAnchor::SameAsStartupBadge);
     }
 
     g_modEnabled.store(g_cfg.enableOnLaunch, std::memory_order_relaxed);
     g_firstTimeSetupOpen.store(!g_cfg.keybindsConfigured, std::memory_order_relaxed);
-    g_showStartupBadgeFast.store(g_cfg.showStartupBadge, std::memory_order_relaxed);
+    SyncFastConfigAtomicsLocked(g_cfg);
     SyncHideFlagsFast(g_cfg, g_cfg.enableOnLaunch);
 }
 
-static void WriteConfigToDisk(const TranquilityConfig& snap) {
-    if (g_iniPath.empty()) return;
-    const char* p = g_iniPath.c_str();
+static bool AtomicWriteUtf16Ini(const std::wstring& path, const std::wstring& content) {
+    if (path.empty()) return false;
+    const std::wstring tmpPath = path + L".tmp";
+    HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
 
-    char buf[32]{};
-    WritePrivateProfileStringA("Settings", "KeybindsConfigured", snap.keybindsConfigured ? "1" : "0", p);
-    WritePrivateProfileStringA("Settings", "EnableToggleKeybind", snap.enableToggleKeybind ? "1" : "0", p);
-    WritePrivateProfileStringA("Settings", "EnableOnLaunch", snap.enableOnLaunch ? "1" : "0", p);
+    const WORD bom = 0xFEFF;
+    DWORD written = 0;
+    bool ok = (WriteFile(hFile, &bom, sizeof(bom), &written, nullptr) && written == sizeof(bom));
+    if (ok && !content.empty()) {
+        const BYTE* ptr = reinterpret_cast<const BYTE*>(content.data());
+        size_t remaining = content.size() * sizeof(wchar_t);
+        while (remaining > 0) {
+            const DWORD chunk = static_cast<DWORD>((std::min)(remaining, static_cast<size_t>(1024 * 1024)));
+            DWORD chunkWritten = 0;
+            if (!WriteFile(hFile, ptr, chunk, &chunkWritten, nullptr) || chunkWritten != chunk) {
+                ok = false;
+                break;
+            }
+            ptr += chunkWritten;
+            remaining -= chunkWritten;
+        }
+    }
+    if (ok) FlushFileBuffers(hFile);
+    CloseHandle(hFile);
 
-    std::snprintf(buf, sizeof(buf), "%d", snap.toggleModBind.vk);
-    WritePrivateProfileStringA("Settings", "ToggleModKey", buf, p);
-    std::snprintf(buf, sizeof(buf), "%u", snap.toggleModBind.mods);
-    WritePrivateProfileStringA("Settings", "ToggleModMods", buf, p);
+    if (!ok) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
 
-    std::snprintf(buf, sizeof(buf), "%d", snap.menuBind.vk);
-    WritePrivateProfileStringA("Settings", "MenuKey", buf, p);
-    std::snprintf(buf, sizeof(buf), "%u", snap.menuBind.mods);
-    WritePrivateProfileStringA("Settings", "MenuMods", buf, p);
+static std::wstring SerializeConfigToIni(const TranquilityConfig& snap) {
+    std::wstring out;
+    out.reserve(2048);
 
-    WritePrivateProfileStringA("Settings", "HidePlayerNames", snap.hidePlayerNames ? "1" : "0", p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.targetPlayer);
-    WritePrivateProfileStringA("Settings", "TargetPlayer", buf, p);
-    WritePrivateProfileStringA("Settings", "HidePlayerRanks", snap.hidePlayerRanks ? "1" : "0", p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.targetRanks);
-    WritePrivateProfileStringA("Settings", "TargetRanks", buf, p);
-    WritePrivateProfileStringA("Settings", "HideMainMenuRank", snap.hideMainMenuRank ? "1" : "0", p);
-    WritePrivateProfileStringA("Settings", "HidePlayerMatchRank", snap.hidePlayerMatchRank ? "1" : "0", p);
-    WritePrivateProfileStringA("Settings", "HideSessionListRank", snap.hideSessionListRank ? "1" : "0", p);
-    WritePrivateProfileStringA("Settings", "HideRankChanceHud", snap.hideRankChanceHud ? "1" : "0", p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.targetRankChanceHud);
-    WritePrivateProfileStringA("Settings", "TargetRankChanceHud", buf, p);
-    WritePrivateProfileStringA("Settings", "HidePlayerPanels", snap.hidePlayerPanels ? "1" : "0", p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.targetPanel);
-    WritePrivateProfileStringA("Settings", "TargetPanel", buf, p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.panelOffset);
-    WritePrivateProfileStringA("Settings", "PanelOffset", buf, p);
-    WritePrivateProfileStringA("Settings", "HideTekkenPower", snap.hideTekkenPower ? "1" : "0", p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.targetPower);
-    WritePrivateProfileStringA("Settings", "TargetPower", buf, p);
-    WritePrivateProfileStringA("Settings", "HideWinStreaks", snap.hideWinStreaks ? "1" : "0", p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.targetWins);
-    WritePrivateProfileStringA("Settings", "TargetWins", buf, p);
-    WritePrivateProfileStringA("Settings", "HideTopStats", snap.hideTopStats ? "1" : "0", p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.targetTopStats);
-    WritePrivateProfileStringA("Settings", "TargetTopStats", buf, p);
-    WritePrivateProfileStringA("Settings", "HideProgressBar", snap.hideProgressBar ? "1" : "0", p);
-    WritePrivateProfileStringA("Settings", "HideRankPromotions", snap.hideRankPromotions ? "1" : "0", p);
-    WritePrivateProfileStringA("Settings", "HideRankPrompts", snap.hideRankPrompts ? "1" : "0", p);
-    WritePrivateProfileStringA("Settings", "HideRankPoints", snap.hideRankPoints ? "1" : "0", p);
-    WritePrivateProfileStringA("Settings", "HideInitialRankPopup", snap.hideInitialRankPopup ? "1" : "0", p);
+    auto appendKV = [&out](const wchar_t* key, const std::wstring& val) {
+        out.append(key);
+        out.push_back(L'=');
+        out.append(val);
+        out.append(L"\r\n");
+        };
+    auto appendBool = [&appendKV](const wchar_t* key, bool v) {
+        appendKV(key, v ? L"1" : L"0");
+        };
+    auto appendInt = [&appendKV](const wchar_t* key, int v) {
+        appendKV(key, std::to_wstring(v));
+        };
+    auto appendUInt = [&appendKV](const wchar_t* key, uint32_t v) {
+        appendKV(key, std::to_wstring(v));
+        };
 
-    WritePrivateProfileStringA("Settings", "ShowStartupBadge", snap.showStartupBadge ? "1" : "0", p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.startupBadgeSeconds);
-    WritePrivateProfileStringA("Settings", "StartupBadgeSeconds", buf, p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.badgeAnchor);
-    WritePrivateProfileStringA("Settings", "BadgeAnchor", buf, p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.badgeCustomX);
-    WritePrivateProfileStringA("Settings", "BadgePosX", buf, p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.badgeCustomY);
-    WritePrivateProfileStringA("Settings", "BadgePosY", buf, p);
+    out.append(L"[Settings]\r\n");
+    appendBool(L"KeybindsConfigured", snap.keybindsConfigured);
+    appendBool(L"EnableToggleKeybind", snap.enableToggleKeybind);
+    appendBool(L"EnableOnLaunch", snap.enableOnLaunch);
+    appendInt(L"ToggleModKey", snap.toggleModBind.vk);
+    appendUInt(L"ToggleModMods", snap.toggleModBind.mods);
+    appendInt(L"MenuKey", snap.menuBind.vk);
+    appendUInt(L"MenuMods", snap.menuBind.mods);
 
-    WritePrivateProfileStringA("Settings", "ShowStatusToast", snap.showStatusToast ? "1" : "0", p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.statusToastSeconds);
-    WritePrivateProfileStringA("Settings", "StatusToastSeconds", buf, p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.statusToastAnchor);
-    WritePrivateProfileStringA("Settings", "StatusToastAnchor", buf, p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.statusToastCustomX);
-    WritePrivateProfileStringA("Settings", "StatusToastPosX", buf, p);
-    std::snprintf(buf, sizeof(buf), "%d", snap.statusToastCustomY);
-    WritePrivateProfileStringA("Settings", "StatusToastPosY", buf, p);
+    appendBool(L"HidePlayerNames", snap.hidePlayerNames);
+    appendInt(L"TargetPlayer", snap.targetPlayer);
+    appendBool(L"HidePlayerRanks", snap.hidePlayerRanks);
+    appendInt(L"TargetRanks", snap.targetRanks);
+    appendBool(L"HideMainMenuRank", snap.hideMainMenuRank);
+    appendBool(L"HidePlayerMatchRank", snap.hidePlayerMatchRank);
+    appendBool(L"HideSessionListRank", snap.hideSessionListRank);
+    appendBool(L"HideRankChanceHud", snap.hideRankChanceHud);
+    appendInt(L"TargetRankChanceHud", snap.targetRankChanceHud);
+    appendBool(L"HidePlayerPanels", snap.hidePlayerPanels);
+    appendInt(L"TargetPanel", snap.targetPanel);
+    appendInt(L"PanelOffset", snap.panelOffset);
+    appendBool(L"HideTekkenPower", snap.hideTekkenPower);
+    appendInt(L"TargetPower", snap.targetPower);
+    appendBool(L"HideWinStreaks", snap.hideWinStreaks);
+    appendInt(L"TargetWins", snap.targetWins);
+    appendBool(L"HideTopStats", snap.hideTopStats);
+    appendInt(L"TargetTopStats", snap.targetTopStats);
+    appendBool(L"HideProgressBar", snap.hideProgressBar);
+    appendBool(L"HideRankPromotions", snap.hideRankPromotions);
+    appendBool(L"HideRankPrompts", snap.hideRankPrompts);
+    appendBool(L"HideRankPoints", snap.hideRankPoints);
+    appendBool(L"HideInitialRankPopup", snap.hideInitialRankPopup);
 
-    WritePrivateProfileStringA("Settings", "CheckForUpdatesOnLaunch", snap.checkForUpdatesOnLaunch ? "1" : "0", p);
-    WritePrivateProfileStringA("Settings", "KeepOldBackups", snap.keepOldBackups ? "1" : "0", p);
+    appendBool(L"ShowStartupBadge", snap.showStartupBadge);
+    appendInt(L"StartupBadgeSeconds", snap.startupBadgeSeconds);
+    appendInt(L"BadgeAnchor", snap.badgeAnchor);
+    appendInt(L"BadgePosX", snap.badgeCustomX);
+    appendInt(L"BadgePosY", snap.badgeCustomY);
+
+    appendBool(L"ShowStatusToast", snap.showStatusToast);
+    appendInt(L"StatusToastSeconds", snap.statusToastSeconds);
+    appendInt(L"StatusToastAnchor", snap.statusToastAnchor);
+    appendInt(L"StatusToastPosX", snap.statusToastCustomX);
+    appendInt(L"StatusToastPosY", snap.statusToastCustomY);
+
+    appendBool(L"CheckForUpdatesOnLaunch", snap.checkForUpdatesOnLaunch);
+    appendBool(L"KeepOldBackups", snap.keepOldBackups);
+
+    if (!snap.customUpdateUrl.empty()) {
+        out.append(L"\r\n[Updates]\r\n");
+        appendKV(L"UpdateUrl", Utf8ToWide(snap.customUpdateUrl));
+    }
+
+    return out;
+}
+
+static void SnapshotAndWriteConfigLocked() {
+    if (g_iniPathW.empty()) return;
+    std::lock_guard<std::mutex> diskLock(g_diskWriteMutex);
+    TranquilityConfig snap{};
+    {
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        snap = g_cfg;
+    }
+    AtomicWriteUtf16Ini(g_iniPathW, SerializeConfigToIni(snap));
 }
 
 static DWORD WINAPI ConfigWriterThread(LPVOID) {
     while (g_configSaveEvent && WaitForSingleObject(g_configSaveEvent, INFINITE) == WAIT_OBJECT_0) {
+        if (g_shuttingDown.load(std::memory_order_acquire)) {
+            if (g_configDirty.exchange(false, std::memory_order_acq_rel)) {
+                SnapshotAndWriteConfigLocked();
+            }
+            break;
+        }
         Sleep(200); // Coalesce rapid clicks into a single off-thread disk write
         ResetEvent(g_configSaveEvent);
         if (!g_configDirty.exchange(false, std::memory_order_acq_rel)) continue;
-        TranquilityConfig snap{};
-        {
-            std::lock_guard<std::mutex> lock(g_cfgMutex);
-            snap = g_cfg;
-        }
-        WriteConfigToDisk(snap);
+        SnapshotAndWriteConfigLocked();
     }
     return 0;
 }
@@ -818,28 +933,22 @@ static void SaveConfig() {
     TranquilityConfig snap{};
     {
         std::lock_guard<std::mutex> lock(g_cfgMutex);
+        SyncFastConfigAtomicsLocked(g_cfg);
         snap = g_cfg;
     }
-    g_showStartupBadgeFast.store(snap.showStartupBadge, std::memory_order_relaxed);
     SyncHideFlagsFast(snap, g_modEnabled.load(std::memory_order_relaxed));
 
     if (g_configSaveEvent) {
         g_configDirty.store(true, std::memory_order_release);
         SetEvent(g_configSaveEvent);
+        return;
     }
-    else {
-        WriteConfigToDisk(snap);
-    }
+    SnapshotAndWriteConfigLocked();
 }
 
 static void FlushPendingConfigSync() {
     if (!g_configDirty.exchange(false, std::memory_order_acq_rel)) return;
-    TranquilityConfig snap{};
-    {
-        std::lock_guard<std::mutex> lock(g_cfgMutex);
-        snap = g_cfg;
-    }
-    WriteConfigToDisk(snap);
+    SnapshotAndWriteConfigLocked();
 }
 
 // ------------------------- In-Game GitHub Releases Update Checker -------------------------
@@ -871,15 +980,8 @@ static std::mutex g_updateMutex;
 static UpdateInfo g_updateInfo;
 static std::atomic<bool> g_updatePopupOpen{ false };
 static std::atomic<bool> g_updateWorkerRunning{ false };
-
-static std::wstring Utf8ToWide(const std::string& utf8) {
-    if (utf8.empty()) return {};
-    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (needed <= 0) return {};
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), out.data(), needed);
-    return out;
-}
+static std::atomic<bool> g_updateInstalledInSession{ false };
+static std::atomic<uint64_t> g_updateInfoVersion{ 1 };
 
 static std::wstring GetParentDirW(const std::wstring& fullPath) {
     const size_t slash = fullPath.find_last_of(L"\\/");
@@ -888,57 +990,106 @@ static std::wstring GetParentDirW(const std::wstring& fullPath) {
 }
 
 static std::string NormalizeVersionTag(const std::string& raw) {
-    std::string s = TrimString(raw);
+    std::string s = TrimWhitespace(raw.c_str());
     if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) {
         s.erase(s.begin());
     }
     return s;
 }
 
-static bool ParseSemVer(const std::string& raw, int outParts[3]) {
+static bool ParseSemVer(const std::string& raw, int outParts[3], bool* outHasPrerelease = nullptr) {
     outParts[0] = outParts[1] = outParts[2] = 0;
+    if (outHasPrerelease) *outHasPrerelease = false;
     const std::string s = NormalizeVersionTag(raw);
     if (s.empty()) return false;
 
     int part = 0;
-    bool hasDigits = false;
+    bool hasDigitsInPart = false;
+    bool anyDigits = false;
     for (size_t i = 0; i < s.size() && part < 3; ++i) {
         const unsigned char c = static_cast<unsigned char>(s[i]);
         if (std::isdigit(c)) {
-            outParts[part] = outParts[part] * 10 + (c - '0');
-            hasDigits = true;
+            if (outParts[part] > 100000000) return false; // Prevent signed overflow
+            outParts[part] = outParts[part] * 10 + static_cast<int>(c - '0');
+            hasDigitsInPart = true;
+            anyDigits = true;
         }
         else if (c == '.') {
+            if (!hasDigitsInPart) return false;
             ++part;
+            hasDigitsInPart = false;
+        }
+        else if (c == '-') {
+            if (outHasPrerelease) *outHasPrerelease = true;
+            break;
         }
         else {
-            break; // Ignore prerelease/build suffix such as -beta
+            break;
         }
     }
-    return hasDigits;
+    return anyDigits && hasDigitsInPart;
 }
 
 static bool IsRemoteVersionNewer(const std::string& remoteVer, const std::string& localVer) {
     int r[3]{}, l[3]{};
-    if (!ParseSemVer(remoteVer, r) || !ParseSemVer(localVer, l)) return false;
+    bool rPre = false, lPre = false;
+    if (!ParseSemVer(remoteVer, r, &rPre) || !ParseSemVer(localVer, l, &lPre)) return false;
     for (int i = 0; i < 3; ++i) {
         if (r[i] != l[i]) return r[i] > l[i];
     }
-    return false;
+    // Stable release (e.g. 1.2.0) is newer than prerelease (e.g. 1.2.0-beta)
+    return lPre && !rPre;
 }
 
-static bool ExtractJsonStringAt(const std::string& json, size_t startPos, std::string& outVal, size_t* outEndPos = nullptr) {
-    if (startPos >= json.size() || json[startPos] != '"') return false;
+static bool ParseHex4(const std::string& s, size_t pos, size_t end, uint32_t& outVal) {
+    if (pos + 4 > end) return false;
+    uint32_t code = 0;
+    for (int k = 0; k < 4; ++k) {
+        const char hc = s[pos + static_cast<size_t>(k)];
+        code <<= 4;
+        if (hc >= '0' && hc <= '9') code |= static_cast<uint32_t>(hc - '0');
+        else if (hc >= 'a' && hc <= 'f') code |= static_cast<uint32_t>(10 + hc - 'a');
+        else if (hc >= 'A' && hc <= 'F') code |= static_cast<uint32_t>(10 + hc - 'A');
+        else return false;
+    }
+    outVal = code;
+    return true;
+}
+
+static void AppendUtf8Codepoint(std::string& out, uint32_t cp) {
+    if (cp < 0x80u) {
+        out.push_back(static_cast<char>(cp));
+    }
+    else if (cp < 0x800u) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+    else if (cp < 0x10000u) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+    else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+static bool ExtractJsonStringAt(const std::string& json, size_t startPos, size_t endPos, std::string& outVal, size_t* outEndPos = nullptr) {
+    const size_t limit = (endPos < json.size()) ? endPos : json.size();
+    if (startPos >= limit || json[startPos] != '"') return false;
     std::string res;
     size_t i = startPos + 1;
-    while (i < json.size()) {
+    while (i < limit) {
         const char c = json[i++];
         if (c == '"') {
             outVal = std::move(res);
             if (outEndPos) *outEndPos = i;
             return true;
         }
-        if (c == '\\' && i < json.size()) {
+        if (c == '\\' && i < limit) {
             const char esc = json[i++];
             switch (esc) {
             case '"':  res.push_back('"'); break;
@@ -949,140 +1100,209 @@ static bool ExtractJsonStringAt(const std::string& json, size_t startPos, std::s
             case 'n':  res.push_back('\n'); break;
             case 'r':  break; // Normalize CRLF to LF for ImGui display
             case 't':  res.push_back('\t'); break;
-            case 'u':
-                if (i + 4 <= json.size()) {
-                    unsigned int code = 0;
-                    for (int k = 0; k < 4; ++k) {
-                        const char hc = json[i + k];
-                        code <<= 4;
-                        if (hc >= '0' && hc <= '9') code |= static_cast<unsigned int>(hc - '0');
-                        else if (hc >= 'a' && hc <= 'f') code |= static_cast<unsigned int>(10 + hc - 'a');
-                        else if (hc >= 'A' && hc <= 'F') code |= static_cast<unsigned int>(10 + hc - 'A');
-                    }
+            case 'u': {
+                uint32_t code = 0;
+                if (ParseHex4(json, i, limit, code)) {
                     i += 4;
-                    if (code < 0x80) res.push_back(static_cast<char>(code));
-                    else if (code < 0x800) {
-                        res.push_back(static_cast<char>(0xC0 | (code >> 6)));
-                        res.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                    // Decode UTF-16 surrogate pairs (e.g. emojis in GitHub release notes)
+                    if (code >= 0xD800u && code <= 0xDBFFu &&
+                        i + 6 <= limit && json[i] == '\\' && json[i + 1] == 'u') {
+                        uint32_t low = 0;
+                        if (ParseHex4(json, i + 2, limit, low) && low >= 0xDC00u && low <= 0xDFFFu) {
+                            i += 6;
+                            code = 0x10000u + (((code - 0xD800u) << 10) | (low - 0xDC00u));
+                        }
                     }
-                    else {
-                        res.push_back(static_cast<char>(0xE0 | (code >> 12)));
-                        res.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-                        res.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                    if (code < 0xD800u || code > 0xDFFFu) {
+                        AppendUtf8Codepoint(res, code);
                     }
                 }
                 break;
+            }
             default:
                 res.push_back(esc);
                 break;
             }
         }
-        else {
+        else if (c != '\r') {
             res.push_back(c);
         }
     }
     return false;
 }
 
-static bool ExtractJsonFieldString(const std::string& json, const char* key, size_t searchFrom, std::string& outVal, size_t* outNextPos = nullptr) {
-    const std::string pattern = std::string("\"") + key + "\"";
-    size_t pos = searchFrom;
-    while ((pos = json.find(pattern, pos)) != std::string::npos) {
-        size_t p = pos + pattern.size();
-        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-        if (p < json.size() && json[p] == ':') {
-            ++p;
-            while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-            if (p < json.size() && json[p] == '"') {
-                return ExtractJsonStringAt(json, p, outVal, outNextPos);
-            }
+static size_t SkipJsonWhitespace(const std::string& json, size_t pos, size_t end) {
+    while (pos < end && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    return pos;
+}
+
+static size_t SkipJsonString(const std::string& json, size_t pos, size_t end) {
+    if (pos >= end || json[pos] != '"') return pos;
+    ++pos;
+    while (pos < end) {
+        const char c = json[pos++];
+        if (c == '\\') {
+            if (pos < end) ++pos;
         }
-        pos += pattern.size();
+        else if (c == '"') {
+            return pos;
+        }
+    }
+    return end;
+}
+
+static size_t SkipJsonValue(const std::string& json, size_t pos, size_t end) {
+    pos = SkipJsonWhitespace(json, pos, end);
+    if (pos >= end) return end;
+
+    const char c = json[pos];
+    if (c == '"') {
+        return SkipJsonString(json, pos, end);
+    }
+    if (c == '{' || c == '[') {
+        int depth = 0;
+        while (pos < end) {
+            const char ch = json[pos];
+            if (ch == '"') {
+                pos = SkipJsonString(json, pos, end);
+                continue;
+            }
+            if (ch == '{' || ch == '[') ++depth;
+            else if (ch == '}' || ch == ']') {
+                --depth;
+                ++pos;
+                if (depth == 0) return pos;
+                continue;
+            }
+            ++pos;
+        }
+        return end;
+    }
+    while (pos < end && json[pos] != ',' && json[pos] != '}' && json[pos] != ']' &&
+        !std::isspace(static_cast<unsigned char>(json[pos]))) {
+        ++pos;
+    }
+    return pos;
+}
+
+static bool FindJsonObjectFieldValue(
+    const std::string& json,
+    size_t objStart,
+    size_t objEnd,
+    const char* targetKey,
+    size_t& outValStart,
+    size_t& outValEnd
+) {
+    size_t p = SkipJsonWhitespace(json, objStart, objEnd);
+    if (p >= objEnd || json[p] != '{') return false;
+    ++p;
+
+    while (p < objEnd) {
+        p = SkipJsonWhitespace(json, p, objEnd);
+        if (p >= objEnd || json[p] == '}') return false;
+        if (json[p] != '"') return false;
+
+        std::string key;
+        size_t afterKey = 0;
+        if (!ExtractJsonStringAt(json, p, objEnd, key, &afterKey)) return false;
+
+        p = SkipJsonWhitespace(json, afterKey, objEnd);
+        if (p >= objEnd || json[p] != ':') return false;
+        p = SkipJsonWhitespace(json, p + 1, objEnd);
+
+        const size_t valStart = p;
+        const size_t valEnd = SkipJsonValue(json, valStart, objEnd);
+        if (key == targetKey) {
+            outValStart = valStart;
+            outValEnd = valEnd;
+            return true;
+        }
+
+        p = SkipJsonWhitespace(json, valEnd, objEnd);
+        if (p < objEnd && json[p] == ',') ++p;
     }
     return false;
 }
 
-static void SanitizeChangelogText(std::string& text) {
-    std::string out;
-    out.reserve(text.size());
-
-    for (size_t i = 0; i < text.size(); ++i) {
-        const char c = text[i];
-        if (c == '\\' && (i + 1) < text.size()) {
-            const char next = text[++i];
-            switch (next) {
-            case 'n':
-                out.push_back('\n');
-                break;
-            case 'r':
-                // Strip CR escape so CRLF (\r\n) becomes a single clean LF (\n)
-                break;
-            case 't':
-                out.push_back('\t');
-                break;
-            case '\\':
-                out.push_back('\\');
-                break;
-            case '"':
-                out.push_back('"');
-                break;
-            case '/':
-                out.push_back('/');
-                break;
-            default:
-                out.push_back('\\');
-                out.push_back(next);
-                break;
-            }
-        }
-        else if (c != '\r') {
-            out.push_back(c);
-        }
-    }
-
-    text.swap(out);
+static bool ExtractJsonObjectFieldString(
+    const std::string& json,
+    size_t objStart,
+    size_t objEnd,
+    const char* key,
+    std::string& outVal
+) {
+    size_t valStart = 0, valEnd = 0;
+    if (!FindJsonObjectFieldValue(json, objStart, objEnd, key, valStart, valEnd)) return false;
+    if (valStart >= valEnd || json[valStart] != '"') return false;
+    return ExtractJsonStringAt(json, valStart, valEnd, outVal);
 }
 
 static std::string ExtractReleaseAssetDownloadUrl(const std::string& json) {
-    const size_t assetsPos = json.find("\"assets\"");
-    if (assetsPos == std::string::npos) return {};
+    size_t assetsStart = 0, assetsEnd = 0;
+    if (!FindJsonObjectFieldValue(json, 0, json.size(), "assets", assetsStart, assetsEnd)) return {};
+    if (assetsStart >= assetsEnd || json[assetsStart] != '[') return {};
 
     const std::string wantedLower = ToLowerAscii(kReleaseAssetName);
     std::string fallbackAsiUrl;
-    size_t cursor = assetsPos;
+    size_t p = assetsStart + 1;
 
-    while (cursor < json.size()) {
-        std::string assetName;
-        size_t afterName = 0;
-        if (!ExtractJsonFieldString(json, "name", cursor, assetName, &afterName)) break;
+    while (p < assetsEnd) {
+        p = SkipJsonWhitespace(json, p, assetsEnd);
+        if (p >= assetsEnd || json[p] == ']') break;
 
-        std::string dlUrl;
-        size_t afterUrl = 0;
-        if (!ExtractJsonFieldString(json, "browser_download_url", afterName, dlUrl, &afterUrl)) break;
-
-        const std::string nameLower = ToLowerAscii(assetName);
-        if (nameLower == wantedLower) {
-            return dlUrl;
+        const size_t itemStart = p;
+        const size_t itemEnd = SkipJsonValue(json, itemStart, assetsEnd);
+        if (itemStart < itemEnd && json[itemStart] == '{') {
+            std::string assetName;
+            std::string dlUrl;
+            if (ExtractJsonObjectFieldString(json, itemStart, itemEnd, "name", assetName) &&
+                ExtractJsonObjectFieldString(json, itemStart, itemEnd, "browser_download_url", dlUrl) &&
+                IsHttpOrHttpsUrl(dlUrl, kIsTestBuild)) {
+                const std::string nameLower = ToLowerAscii(assetName);
+                if (nameLower == wantedLower) {
+                    return dlUrl;
+                }
+                if (fallbackAsiUrl.empty() && nameLower.size() >= 4 &&
+                    nameLower.compare(nameLower.size() - 4, 4, ".asi") == 0) {
+                    fallbackAsiUrl = dlUrl;
+                }
+            }
         }
-        if (fallbackAsiUrl.empty() && nameLower.size() >= 4 &&
-            nameLower.compare(nameLower.size() - 4, 4, ".asi") == 0) {
-            fallbackAsiUrl = dlUrl;
-        }
-        cursor = afterUrl;
+
+        p = SkipJsonWhitespace(json, itemEnd, assetsEnd);
+        if (p < assetsEnd && json[p] == ',') ++p;
     }
     return fallbackAsiUrl;
 }
 
-// Supports both https:// (GitHub Releases) and plain http:// (local PowerShell mock server)
+static void SetUpdateErrorState(bool isManual, const std::string& err) {
+    {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        if (isManual) {
+            g_updateInfo.state = UpdateState::Error;
+            g_updateInfo.statusMessage = err;
+        }
+        else {
+            g_updateInfo.state = UpdateState::Idle;
+            g_updateInfo.statusMessage.clear();
+        }
+        g_updateInfoVersion.fetch_add(1, std::memory_order_release);
+    }
+    g_updateWorkerRunning.store(false, std::memory_order_release);
+}
+
+// Uses https:// for GitHub Releases (and allows http:// only when kIsTestBuild is true)
 static bool WinHttpRequestToMemoryOrFile(
     const std::string& urlUtf8,
     std::string* outBody,
     const std::wstring* outFilePath,
     bool trackDownloadProgress,
-    DWORD* outHttpStatus,
     std::string& outError
 ) {
-    if (outHttpStatus) *outHttpStatus = 0;
+    if (!IsHttpOrHttpsUrl(urlUtf8, kIsTestBuild)) {
+        outError = "Unsupported or invalid update URL scheme.";
+        return false;
+    }
     const std::wstring urlW = Utf8ToWide(urlUtf8);
     if (urlW.empty()) {
         outError = "Invalid URL.";
@@ -1093,13 +1313,20 @@ static bool WinHttpRequestToMemoryOrFile(
     uc.dwStructSize = sizeof(uc);
     wchar_t hostBuf[256]{};
     wchar_t pathBuf[2048]{};
+    wchar_t extraBuf[2048]{};
     uc.lpszHostName = hostBuf;
     uc.dwHostNameLength = static_cast<DWORD>(sizeof(hostBuf) / sizeof(hostBuf[0]));
     uc.lpszUrlPath = pathBuf;
     uc.dwUrlPathLength = static_cast<DWORD>(sizeof(pathBuf) / sizeof(pathBuf[0]));
+    uc.lpszExtraInfo = extraBuf;
+    uc.dwExtraInfoLength = static_cast<DWORD>(sizeof(extraBuf) / sizeof(extraBuf[0]));
 
     if (!WinHttpCrackUrl(urlW.c_str(), static_cast<DWORD>(urlW.size()), 0, &uc)) {
         outError = "Failed to parse update URL.";
+        return false;
+    }
+    if (uc.nScheme != INTERNET_SCHEME_HTTPS && !(kIsTestBuild && uc.nScheme == INTERNET_SCHEME_HTTP)) {
+        outError = "Unsupported URL scheme.";
         return false;
     }
 
@@ -1107,9 +1334,13 @@ static bool WinHttpRequestToMemoryOrFile(
     const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
     std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
     if (path.empty()) path = L"/";
+    if (uc.dwExtraInfoLength > 0) {
+        path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    }
 
+    const std::wstring userAgent = L"TK8-CustomTitle-ASI/" + Utf8ToWide(kModVersion);
     HINTERNET hSession = WinHttpOpen(
-        L"TK8-Tranquility-ASI/1.1",
+        userAgent.c_str(),
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -1121,7 +1352,9 @@ static bool WinHttpRequestToMemoryOrFile(
     }
 
     WinHttpSetTimeouts(hSession, 6000, 8000, 10000, 20000);
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD redirectPolicy = kIsTestBuild
+        ? WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
+        : WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
     bool ok = false;
@@ -1154,7 +1387,6 @@ static bool WinHttpRequestToMemoryOrFile(
                     &statusSize,
                     WINHTTP_NO_HEADER_INDEX
                 );
-                if (outHttpStatus) *outHttpStatus = statusCode;
 
                 if (statusCode == 200) {
                     wchar_t lenBuf[64]{};
@@ -1170,81 +1402,100 @@ static bool WinHttpRequestToMemoryOrFile(
                     )) {
                         contentLen = std::wcstoull(lenBuf, nullptr, 10);
                     }
-                    if (trackDownloadProgress) {
-                        std::lock_guard<std::mutex> lock(g_updateMutex);
-                        g_updateInfo.bytesDownloaded = 0;
-                        g_updateInfo.totalBytes = contentLen;
-                    }
-
-                    HANDLE hFile = INVALID_HANDLE_VALUE;
-                    if (outFilePath) {
-                        hFile = CreateFileW(
-                            outFilePath->c_str(),
-                            GENERIC_WRITE,
-                            0,
-                            nullptr,
-                            CREATE_ALWAYS,
-                            FILE_ATTRIBUTE_NORMAL,
-                            nullptr
-                        );
-                    }
-
-                    if (!outFilePath || hFile != INVALID_HANDLE_VALUE) {
-                        bool readOk = true;
-                        uint64_t totalRead = 0;
-                        std::vector<char> chunk(16384);
-
-                        for (;;) {
-                            DWORD avail = 0;
-                            if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
-                                readOk = false;
-                                break;
-                            }
-                            if (avail == 0) break;
-
-                            DWORD toRead = (avail > chunk.size()) ? static_cast<DWORD>(chunk.size()) : avail;
-                            DWORD didRead = 0;
-                            if (!WinHttpReadData(hRequest, chunk.data(), toRead, &didRead)) {
-                                readOk = false;
-                                break;
-                            }
-                            if (didRead == 0) break;
-
-                            totalRead += didRead;
-                            if (outBody) {
-                                if (totalRead > 2u * 1024u * 1024u) {
-                                    readOk = false;
-                                    outError = "Release response too large.";
-                                    break;
-                                }
-                                outBody->append(chunk.data(), didRead);
-                            }
-                            if (hFile != INVALID_HANDLE_VALUE) {
-                                DWORD written = 0;
-                                if (!WriteFile(hFile, chunk.data(), didRead, &written, nullptr) || written != didRead) {
-                                    readOk = false;
-                                    outError = "Failed writing temporary update file.";
-                                    break;
-                                }
-                            }
-                            if (trackDownloadProgress) {
-                                std::lock_guard<std::mutex> lock(g_updateMutex);
-                                g_updateInfo.bytesDownloaded = totalRead;
-                            }
-                        }
-
-                        if (hFile != INVALID_HANDLE_VALUE) {
-                            CloseHandle(hFile);
-                        }
-                        if (readOk && totalRead > 0) {
-                            ok = true;
-                        }
-                        else if (outError.empty()) {
-                            outError = "Download interrupted or empty response.";
-                        }
+                    constexpr uint64_t kMaxDiskDownloadBytes = 64ull * 1024ull * 1024ull;
+                    if (outFilePath && contentLen > kMaxDiskDownloadBytes) {
+                        outError = "Update file exceeds maximum allowed size.";
                     }
                     else {
-                        outError = "Could not create temporary update file.";
+                        if (trackDownloadProgress) {
+                            std::lock_guard<std::mutex> lock(g_updateMutex);
+                            g_updateInfo.bytesDownloaded = 0;
+                            g_updateInfo.totalBytes = contentLen;
+                            g_updateInfoVersion.fetch_add(1, std::memory_order_release);
+                        }
+
+                        HANDLE hFile = INVALID_HANDLE_VALUE;
+                        if (outFilePath) {
+                            hFile = CreateFileW(
+                                outFilePath->c_str(),
+                                GENERIC_WRITE,
+                                0,
+                                nullptr,
+                                CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL,
+                                nullptr
+                            );
+                        }
+
+                        if (!outFilePath || hFile != INVALID_HANDLE_VALUE) {
+                            bool readOk = true;
+                            uint64_t totalRead = 0;
+                            std::vector<char> chunk(16384);
+
+                            while (!g_shuttingDown.load(std::memory_order_acquire)) {
+                                DWORD avail = 0;
+                                if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
+                                    readOk = false;
+                                    break;
+                                }
+                                if (avail == 0) break;
+
+                                DWORD toRead = (avail > chunk.size()) ? static_cast<DWORD>(chunk.size()) : avail;
+                                DWORD didRead = 0;
+                                if (!WinHttpReadData(hRequest, chunk.data(), toRead, &didRead)) {
+                                    readOk = false;
+                                    break;
+                                }
+                                if (didRead == 0) break;
+
+                                totalRead += didRead;
+                                if (outBody) {
+                                    if (totalRead > 2u * 1024u * 1024u) {
+                                        readOk = false;
+                                        outError = "Release response too large.";
+                                        break;
+                                    }
+                                    outBody->append(chunk.data(), didRead);
+                                }
+                                if (hFile != INVALID_HANDLE_VALUE) {
+                                    if (totalRead > kMaxDiskDownloadBytes) {
+                                        readOk = false;
+                                        outError = "Update download exceeded maximum allowed size.";
+                                        break;
+                                    }
+                                    DWORD written = 0;
+                                    if (!WriteFile(hFile, chunk.data(), didRead, &written, nullptr) || written != didRead) {
+                                        readOk = false;
+                                        outError = "Failed writing temporary update file.";
+                                        break;
+                                    }
+                                }
+                                if (trackDownloadProgress) {
+                                    std::lock_guard<std::mutex> lock(g_updateMutex);
+                                    g_updateInfo.bytesDownloaded = totalRead;
+                                    g_updateInfoVersion.fetch_add(1, std::memory_order_release);
+                                }
+                            }
+
+                            if (hFile != INVALID_HANDLE_VALUE) {
+                                if (readOk) FlushFileBuffers(hFile);
+                                CloseHandle(hFile);
+                            }
+                            if (g_shuttingDown.load(std::memory_order_acquire)) {
+                                outError = "Download cancelled on shutdown.";
+                            }
+                            else if (readOk && totalRead > 0 && (contentLen == 0 || totalRead == contentLen)) {
+                                ok = true;
+                            }
+                            else if (outError.empty()) {
+                                outError = (contentLen > 0 && totalRead != contentLen)
+                                    ? "Download truncated before completion."
+                                    : "Download interrupted or empty response.";
+                            }
+                        }
+                        else {
+                            outError = "Could not create temporary update file.";
+                        }
                     }
                 }
                 else {
@@ -1274,7 +1525,6 @@ static bool WinHttpRequestToMemoryOrFile(
 static void CleanupStaleUpdateFilesOnLaunch() {
     if (g_modulePathW.empty()) return;
 
-    // Always clean leftover staging/non-backup temporary files from prior updates
     DeleteFileW((g_modulePathW + L".tmp").c_str());
     DeleteFileW((g_modulePathW + L".old_tmp").c_str());
 
@@ -1285,7 +1535,6 @@ static void CleanupStaleUpdateFilesOnLaunch() {
     }
     if (keepBackups) return;
 
-    // When Keep Old Version Backups (.old) is disabled, remove old Tranquility_v*.old backups on next launch
     const std::wstring dir = GetParentDirW(g_modulePathW);
     const std::wstring prefixW = Utf8ToWide(kBackupPrefix);
     const std::wstring patterns[2] = {
@@ -1309,52 +1558,45 @@ static void CleanupStaleUpdateFilesOnLaunch() {
 static DWORD WINAPI UpdateCheckThread(LPVOID param) {
     const bool isManual = (param != nullptr);
 
-    std::string targetUrl;
-    {
+    if (g_updateInstalledInSession.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> lock(g_updateMutex);
+            g_updateInfo.state = UpdateState::Installed;
+            g_updateInfo.statusMessage = "Update already installed (v" + g_updateInfo.latestVersion + "). Restart Tekken 8 to apply.";
+            g_updateInfoVersion.fetch_add(1, std::memory_order_release);
+        }
+        g_updateWorkerRunning.store(false, std::memory_order_release);
+        return 0;
+    }
+
+    std::string targetUrl = kDefaultUpdateApiUrl;
+    if constexpr (kIsTestBuild) {
         std::lock_guard<std::mutex> lock(g_cfgMutex);
-        targetUrl = !g_cfg.customUpdateUrl.empty() ? g_cfg.customUpdateUrl : kDefaultUpdateApiUrl;
+        if (!g_cfg.customUpdateUrl.empty()) {
+            targetUrl = g_cfg.customUpdateUrl;
+        }
     }
 
     std::string body;
-    DWORD httpStatus = 0;
     std::string err;
-    const bool ok = WinHttpRequestToMemoryOrFile(targetUrl, &body, nullptr, false, &httpStatus, err);
-
-    if (!ok) {
-        std::lock_guard<std::mutex> lock(g_updateMutex);
-        if (isManual) {
-            g_updateInfo.state = UpdateState::Error;
-            g_updateInfo.statusMessage = err;
-        }
-        else {
-            g_updateInfo.state = UpdateState::Idle;
-            g_updateInfo.statusMessage.clear();
-        }
-        g_updateWorkerRunning.store(false, std::memory_order_release);
+    if (!WinHttpRequestToMemoryOrFile(targetUrl, &body, nullptr, false, err)) {
+        SetUpdateErrorState(isManual, err);
         return 0;
     }
 
     std::string tagName;
-    if (!ExtractJsonFieldString(body, "tag_name", 0, tagName) || tagName.empty()) {
-        std::lock_guard<std::mutex> lock(g_updateMutex);
-        if (isManual) {
-            g_updateInfo.state = UpdateState::Error;
-            g_updateInfo.statusMessage = "Invalid release metadata (missing tag_name).";
-        }
-        else {
-            g_updateInfo.state = UpdateState::Idle;
-        }
-        g_updateWorkerRunning.store(false, std::memory_order_release);
+    if (!ExtractJsonObjectFieldString(body, 0, body.size(), "tag_name", tagName) || tagName.empty()) {
+        SetUpdateErrorState(isManual, "Invalid release metadata (missing tag_name).");
         return 0;
     }
 
     std::string changelog;
-    ExtractJsonFieldString(body, "body", 0, changelog);
-    SanitizeChangelogText(changelog);
+    ExtractJsonObjectFieldString(body, 0, body.size(), "body", changelog);
     if (changelog.empty()) changelog = "No changelog provided for this release.";
 
     std::string htmlUrl;
-    if (!ExtractJsonFieldString(body, "html_url", 0, htmlUrl) || htmlUrl.empty()) {
+    if (!ExtractJsonObjectFieldString(body, 0, body.size(), "html_url", htmlUrl) ||
+        !IsHttpOrHttpsUrl(htmlUrl, kIsTestBuild)) {
         htmlUrl = kDefaultReleasePageUrl;
     }
 
@@ -1372,6 +1614,7 @@ static DWORD WINAPI UpdateCheckThread(LPVOID param) {
             g_updateInfo.statusMessage = "Update available: v" + cleanRemote;
             g_updateInfo.bytesDownloaded = 0;
             g_updateInfo.totalBytes = 0;
+            g_updateInfoVersion.fetch_add(1, std::memory_order_release);
         }
         g_updatePopupOpen.store(true, std::memory_order_release);
     }
@@ -1380,6 +1623,7 @@ static DWORD WINAPI UpdateCheckThread(LPVOID param) {
         g_updateInfo.state = UpdateState::UpToDate;
         g_updateInfo.latestVersion = cleanRemote;
         g_updateInfo.statusMessage = "Up to date (v" + std::string(kModVersion) + ")";
+        g_updateInfoVersion.fetch_add(1, std::memory_order_release);
     }
 
     g_updateWorkerRunning.store(false, std::memory_order_release);
@@ -1395,20 +1639,50 @@ static bool VerifyDownloadedBinaryHeader(const std::wstring& tmpPath, std::strin
 
     LARGE_INTEGER fileSize{};
     const bool gotSize = GetFileSizeEx(h, &fileSize) != 0;
-    unsigned char hdr[2]{};
+    unsigned char buf[4096]{};
     DWORD bytesRead = 0;
-    const bool readOk = ReadFile(h, hdr, 2, &bytesRead, nullptr) != 0;
+    const bool readOk = ReadFile(h, buf, sizeof(buf), &bytesRead, nullptr) != 0;
     CloseHandle(h);
 
     const LONGLONG minBytes = kIsTestBuild ? 2 : 4096;
-    if (!gotSize || fileSize.QuadPart < minBytes || !readOk || bytesRead < 2 || hdr[0] != 'M' || hdr[1] != 'Z') {
+    if (!gotSize || fileSize.QuadPart < minBytes || !readOk || bytesRead < 2 || buf[0] != 'M' || buf[1] != 'Z') {
         outError = "Downloaded file failed PE (MZ) verification.";
         return false;
     }
+
+    if constexpr (!kIsTestBuild) {
+        if (bytesRead < sizeof(IMAGE_DOS_HEADER)) {
+            outError = "Downloaded file has truncated DOS header.";
+            return false;
+        }
+        IMAGE_DOS_HEADER dos{};
+        std::memcpy(&dos, buf, sizeof(dos));
+        if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 ||
+            static_cast<size_t>(dos.e_lfanew) + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) > bytesRead) {
+            outError = "Downloaded file failed PE header layout verification.";
+            return false;
+        }
+        DWORD ntSig = 0;
+        IMAGE_FILE_HEADER fileHdr{};
+        std::memcpy(&ntSig, buf + dos.e_lfanew, sizeof(ntSig));
+        std::memcpy(&fileHdr, buf + dos.e_lfanew + sizeof(DWORD), sizeof(fileHdr));
+        if (ntSig != IMAGE_NT_SIGNATURE ||
+            fileHdr.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+            (fileHdr.Characteristics & IMAGE_FILE_DLL) == 0) {
+            outError = "Downloaded file is not a valid x64 DLL/ASI binary.";
+            return false;
+        }
+    }
+
     return true;
 }
 
 static DWORD WINAPI UpdateDownloadThread(LPVOID) {
+    if (g_updateInstalledInSession.load(std::memory_order_acquire)) {
+        g_updateWorkerRunning.store(false, std::memory_order_release);
+        return 0;
+    }
+
     std::string dlUrl;
     std::string targetVer;
     {
@@ -1419,34 +1693,25 @@ static DWORD WINAPI UpdateDownloadThread(LPVOID) {
         g_updateInfo.statusMessage = "Downloading v" + targetVer + "...";
         g_updateInfo.bytesDownloaded = 0;
         g_updateInfo.totalBytes = 0;
+        g_updateInfoVersion.fetch_add(1, std::memory_order_release);
     }
 
     if (dlUrl.empty() || g_modulePathW.empty()) {
-        std::lock_guard<std::mutex> lock(g_updateMutex);
-        g_updateInfo.state = UpdateState::Error;
-        g_updateInfo.statusMessage = "Release asset download URL not found.";
-        g_updateWorkerRunning.store(false, std::memory_order_release);
+        SetUpdateErrorState(true, "Release asset download URL not found.");
         return 0;
     }
 
     const std::wstring tmpPath = g_modulePathW + L".tmp";
-    DWORD httpStatus = 0;
     std::string err;
-    if (!WinHttpRequestToMemoryOrFile(dlUrl, nullptr, &tmpPath, true, &httpStatus, err)) {
+    if (!WinHttpRequestToMemoryOrFile(dlUrl, nullptr, &tmpPath, true, err)) {
         DeleteFileW(tmpPath.c_str());
-        std::lock_guard<std::mutex> lock(g_updateMutex);
-        g_updateInfo.state = UpdateState::Error;
-        g_updateInfo.statusMessage = err;
-        g_updateWorkerRunning.store(false, std::memory_order_release);
+        SetUpdateErrorState(true, err);
         return 0;
     }
 
     if (!VerifyDownloadedBinaryHeader(tmpPath, err)) {
         DeleteFileW(tmpPath.c_str());
-        std::lock_guard<std::mutex> lock(g_updateMutex);
-        g_updateInfo.state = UpdateState::Error;
-        g_updateInfo.statusMessage = err;
-        g_updateWorkerRunning.store(false, std::memory_order_release);
+        SetUpdateErrorState(true, err);
         return 0;
     }
 
@@ -1456,7 +1721,6 @@ static DWORD WINAPI UpdateDownloadThread(LPVOID) {
         keepBackups = g_cfg.keepOldBackups;
     }
 
-    // Flush any queued .ini changes before backing up the config file
     FlushPendingConfigSync();
 
     const std::wstring dir = GetParentDirW(g_modulePathW);
@@ -1468,39 +1732,34 @@ static DWORD WINAPI UpdateDownloadThread(LPVOID) {
         ? (dir + Utf8ToWide(backupAsiUtf8))
         : (g_modulePathW + L".old_tmp");
 
-    bool iniBackedUp = false;
-    if (keepBackups && !g_iniPathW.empty()) {
-        const std::wstring backupIniPath = dir + Utf8ToWide(backupIniUtf8);
-        iniBackedUp = (CopyFileW(g_iniPathW.c_str(), backupIniPath.c_str(), FALSE) != 0);
-    }
-
-    // Windows allows renaming a loaded DLL on the same volume while keeping the current image active in memory
     if (!MoveFileExW(g_modulePathW.c_str(), backupAsiPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(tmpPath.c_str());
-        std::lock_guard<std::mutex> lock(g_updateMutex);
-        g_updateInfo.state = UpdateState::Error;
-        g_updateInfo.statusMessage = "Failed to rename active .asi (check folder permissions).";
-        g_updateWorkerRunning.store(false, std::memory_order_release);
+        SetUpdateErrorState(true, "Failed to rename active .asi (check folder permissions).");
         return 0;
     }
 
     if (!MoveFileExW(tmpPath.c_str(), g_modulePathW.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        // Roll back the original file if promoting the new .tmp fails
         MoveFileExW(backupAsiPath.c_str(), g_modulePathW.c_str(), MOVEFILE_REPLACE_EXISTING);
         DeleteFileW(tmpPath.c_str());
-        std::lock_guard<std::mutex> lock(g_updateMutex);
-        g_updateInfo.state = UpdateState::Error;
-        g_updateInfo.statusMessage = "Failed to install downloaded .asi; original restored.";
-        g_updateWorkerRunning.store(false, std::memory_order_release);
+        SetUpdateErrorState(true, "Failed to install downloaded .asi; original restored.");
         return 0;
     }
 
+    bool iniBackedUp = false;
+    if (keepBackups && !g_iniPathW.empty()) {
+        const std::wstring backupIniPath = dir + Utf8ToWide(backupIniUtf8);
+        std::lock_guard<std::mutex> diskLock(g_diskWriteMutex);
+        iniBackedUp = (CopyFileW(g_iniPathW.c_str(), backupIniPath.c_str(), FALSE) != 0);
+    }
+
+    g_updateInstalledInSession.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_updateMutex);
         g_updateInfo.state = UpdateState::Installed;
         g_updateInfo.statusMessage = "Update installed (v" + targetVer + "). Restart Tekken 8 to apply.";
         g_updateInfo.backupAsiName = keepBackups ? backupAsiUtf8 : "";
         g_updateInfo.backupIniName = (keepBackups && iniBackedUp) ? backupIniUtf8 : "";
+        g_updateInfoVersion.fetch_add(1, std::memory_order_release);
     }
 
     g_updateWorkerRunning.store(false, std::memory_order_release);
@@ -1508,22 +1767,26 @@ static DWORD WINAPI UpdateDownloadThread(LPVOID) {
 }
 
 static void StartUpdateCheckAsync(bool isManual) {
+    if (g_shuttingDown.load(std::memory_order_acquire)) return;
     if (g_updateWorkerRunning.exchange(true, std::memory_order_acq_rel)) return;
     {
         std::lock_guard<std::mutex> lock(g_updateMutex);
         g_updateInfo.state = UpdateState::Checking;
         g_updateInfo.statusMessage = "Checking for updates...";
+        g_updateInfoVersion.fetch_add(1, std::memory_order_release);
     }
     HANDLE h = CreateThread(nullptr, 0, UpdateCheckThread, isManual ? reinterpret_cast<LPVOID>(1) : nullptr, 0, nullptr);
     if (h) CloseHandle(h);
-    else g_updateWorkerRunning.store(false, std::memory_order_release);
+    else SetUpdateErrorState(isManual, "Failed to start update check thread.");
 }
 
 static void StartUpdateDownloadAsync() {
+    if (g_shuttingDown.load(std::memory_order_acquire)) return;
+    if (g_updateInstalledInSession.load(std::memory_order_acquire)) return;
     if (g_updateWorkerRunning.exchange(true, std::memory_order_acq_rel)) return;
     HANDLE h = CreateThread(nullptr, 0, UpdateDownloadThread, nullptr, 0, nullptr);
     if (h) CloseHandle(h);
-    else g_updateWorkerRunning.store(false, std::memory_order_release);
+    else SetUpdateErrorState(true, "Failed to start update download thread.");
 }
 
 // ------------------------- Patch-Resistant UE5 Runtime Resolver -------------------------
@@ -1614,8 +1877,10 @@ static SDK::UFunction* g_dialogInvokeDecideFunc = nullptr;
 static SDK::UFunction* g_resultNewSetPlayerNameFunc = nullptr;
 static SDK::UFunction* g_resultNewSetIsGhostFunc = nullptr;
 
-// Wwise & Polaris audio classes/functions (GoD 1-8 rank promotion muting)
+// Wwise & Polaris audio classes/functions (GoD 1-8 rank promotion & gauge muting)
 static SDK::UClass* g_akAudioEventClass = nullptr;
+static SDK::UFunction* g_akLoadDataFunc = nullptr;
+static SDK::UFunction* g_akUnloadDataFunc = nullptr;
 static SDK::UFunction* g_akPostEventFunc = nullptr;
 static SDK::UFunction* g_akPostEventAtLocFunc = nullptr;
 static SDK::UFunction* g_akPostEventByNameFunc = nullptr;
@@ -1685,26 +1950,50 @@ static SDK::FName g_rimColorFName{};
 static bool g_gobjectsMatchedStatic = false;
 static std::atomic<bool> g_resolverReady{ false };
 static std::atomic<bool> g_resolverDone{ false };
-static char g_resolverStatus[128] = "Initializing...";
+static std::mutex g_resolverStatusMutex;
+static char g_resolverStatus[256] = "Initializing...";
+
+static void SetResolverStatus(const char* text) {
+    std::lock_guard<std::mutex> lock(g_resolverStatusMutex);
+    std::snprintf(g_resolverStatus, sizeof(g_resolverStatus), "%s", text ? text : "");
+}
+
+static std::string GetResolverStatusCopy() {
+    std::lock_guard<std::mutex> lock(g_resolverStatusMutex);
+    return std::string(g_resolverStatus);
+}
 
 using ProcessEventFn = void(__fastcall*)(SDK::UObject*, SDK::UFunction*, void*);
 static ProcessEventFn oProcessEvent = nullptr;
 
-// Used ONLY during one-time startup discovery (never in hot ProcessEvent / sweep loops)
+static inline void CallEngineFunc(SDK::UObject* obj, SDK::UFunction* fn, void* params) {
+    if (!obj || !fn || !oProcessEvent) return;
+    oProcessEvent(obj, fn, params);
+}
+
+// Used ONLY during one-time startup discovery / bus validation (never in hot ProcessEvent / sweep loops)
 static bool IsReadableMemory(const void* ptr, size_t size) {
-    if (!ptr || reinterpret_cast<uintptr_t>(ptr) < 0x10000) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    if (!ptr || size == 0) return false;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+    if (start < 0x10000 || start > UINTPTR_MAX - size) return false;
+    const uintptr_t end = start + size;
 
     const DWORD readableMask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
         PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if ((mbi.Protect & readableMask) == 0) return false;
 
-    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
-    const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return (start + size) <= regionEnd;
+    uintptr_t cur = start;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+        if ((mbi.Protect & readableMask) == 0) return false;
+
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regionEnd <= cur) return false;
+        cur = regionEnd;
+    }
+    return true;
 }
 
 static inline bool IsLikelyValidPtr(const void* ptr) {
@@ -1712,8 +2001,62 @@ static inline bool IsLikelyValidPtr(const void* ptr) {
     return p >= 0x10000 && p < 0x00007FFFFFFFFFFFULL;
 }
 
-static bool IsValidGObjectsCandidate(uintptr_t addr) {
-    if (!IsReadableMemory(reinterpret_cast<void*>(addr), sizeof(FChunkedArrayHeader))) return false;
+static constexpr uint32_t kDestroyedObjFlags = 0x00008000u | 0x00010000u; // RF_BeginDestroyed | RF_FinishDestroyed
+
+static inline bool IsLikelyValidUObjectPtr(const void* ptr) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+    return p >= 0x10000 && p < 0x00007FFFFFFFFFFFULL && (p & 0x7u) == 0;
+}
+
+// Pure-POD SEH read helpers (no C++ objects with destructors -> MSVC C2712 safe)
+static bool SafeReadUObjectMetaSEH(const SDK::UObject* obj, int32_t* outIndex, uint32_t* outFlags, const SDK::UClass** outClass) {
+    __try {
+        *outIndex = obj->Index;
+        *outFlags = static_cast<uint32_t>(obj->Flags);
+        *outClass = obj->Class;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool SafeReadPtrSEH(const void* addr, void** outPtr) {
+    __try {
+        *outPtr = *reinterpret_cast<void* const*>(addr);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        *outPtr = nullptr;
+        return false;
+    }
+}
+
+static bool SafeReadInt32SEH(const void* addr, int32_t* outVal) {
+    __try {
+        *outVal = *reinterpret_cast<const int32_t*>(addr);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        *outVal = 0;
+        return false;
+    }
+}
+
+static inline bool IsLiveUObjectFast(const SDK::UObject* obj) {
+    if (!IsLikelyValidUObjectPtr(obj) || !g_gobjects) return false;
+    int32_t idx = -1;
+    uint32_t flags = 0;
+    const SDK::UClass* cls = nullptr;
+    if (!SafeReadUObjectMetaSEH(obj, &idx, &flags, &cls)) return false;
+    if (idx < 0 || idx >= g_gobjects->Num()) return false;
+    if (g_gobjects->GetByIndex(idx) != obj) return false;
+    if ((flags & kDestroyedObjFlags) != 0) return false;
+    return IsLikelyValidUObjectPtr(cls);
+}
+
+static bool IsValidGObjectsCandidate(uintptr_t addr, bool headerAlreadyVerified = false) {
+    if (!headerAlreadyVerified && !IsReadableMemory(reinterpret_cast<void*>(addr), sizeof(FChunkedArrayHeader))) return false;
     const auto* hdr = reinterpret_cast<const FChunkedArrayHeader*>(addr);
 
     if (hdr->MaxElements < 0x10000 || hdr->MaxElements > 0x2000000) return false;
@@ -1738,15 +2081,15 @@ static bool IsValidGObjectsCandidate(uintptr_t addr) {
     return true;
 }
 
-static bool IsValidFNamePoolCandidate(uintptr_t addr) {
-    if (!IsReadableMemory(reinterpret_cast<void*>(addr), 0x18)) return false;
+static bool IsValidFNamePoolCandidate(uintptr_t addr, bool headerAlreadyVerified = false) {
+    if (!headerAlreadyVerified && !IsReadableMemory(reinterpret_cast<void*>(addr), 0x18)) return false;
     const auto* hdr = reinterpret_cast<const FNamePoolHeader*>(addr);
 
     if (hdr->CurrentBlock >= 8192) return false;
     if (hdr->CurrentByteCursor == 0 || hdr->CurrentByteCursor > 0x20000) return false;
 
     const uint8_t* block0 = hdr->Blocks[0];
-    if (!IsReadableMemory(block0, 32)) return false;
+    if (!IsLikelyValidPtr(block0) || !IsReadableMemory(block0, 32)) return false;
 
     const uint16_t h0 = *reinterpret_cast<const uint16_t*>(block0);
     if ((h0 & 1) != 0 || (h0 >> 6) != 4) return false;
@@ -1765,6 +2108,55 @@ static bool IsValidFNamePoolCandidate(uintptr_t addr) {
     return true;
 }
 
+template <typename Predicate>
+static uintptr_t ScanWritableSections(size_t minSectionSize, size_t headerSize, Predicate&& pred) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!base) return 0;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+
+    const DWORD readableMask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if ((sec->Characteristics & IMAGE_SCN_MEM_WRITE) == 0) continue;
+        const size_t size = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (size < minSectionSize || size < headerSize) continue;
+
+        const uintptr_t secStart = base + sec->VirtualAddress;
+        const uintptr_t secEnd = secStart + size;
+
+        // Query memory protection once per VirtualQuery region instead of per 8-byte step
+        uintptr_t regionCur = secStart;
+        while (regionCur < secEnd) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<const void*>(regionCur), &mbi, sizeof(mbi)) == 0) break;
+            const uintptr_t regionEnd = (std::min)(
+                secEnd,
+                reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize
+                );
+            if (regionEnd <= regionCur) break;
+
+            const bool readable = (mbi.State == MEM_COMMIT) &&
+                ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0) &&
+                ((mbi.Protect & readableMask) != 0);
+
+            if (readable && (regionEnd - regionCur) >= headerSize) {
+                const uintptr_t scanStart = (regionCur + 7u) & ~static_cast<uintptr_t>(7u);
+                const uintptr_t scanEnd = regionEnd - headerSize;
+                for (uintptr_t cur = scanStart; cur <= scanEnd; cur += 8) {
+                    if (pred(cur)) return cur;
+                }
+            }
+            regionCur = regionEnd;
+        }
+    }
+    return 0;
+}
+
 static GObjectsPtr FindGObjects() {
     const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     const uintptr_t staticAddr = base + static_cast<uintptr_t>(SDK::Offsets::GObjects);
@@ -1774,62 +2166,46 @@ static GObjectsPtr FindGObjects() {
     }
 
     g_gobjectsMatchedStatic = false;
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
-
-    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
-        if ((sec->Characteristics & IMAGE_SCN_MEM_WRITE) == 0) continue;
-        const size_t size = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
-        if (size < sizeof(FChunkedArrayHeader)) continue;
-
-        const uintptr_t start = base + sec->VirtualAddress;
-        const uintptr_t end = start + size - sizeof(FChunkedArrayHeader);
-        for (uintptr_t cur = start; cur <= end; cur += 8) {
-            if (IsValidGObjectsCandidate(cur)) return reinterpret_cast<GObjectsPtr>(cur);
-        }
-    }
-    return nullptr;
+    const uintptr_t found = ScanWritableSections(
+        sizeof(FChunkedArrayHeader),
+        sizeof(FChunkedArrayHeader),
+        [](uintptr_t cur) { return IsValidGObjectsCandidate(cur, true); }
+    );
+    return reinterpret_cast<GObjectsPtr>(found);
 }
 
 static FNamePoolHeader* FindFNamePool() {
-    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
-
-    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
-        if ((sec->Characteristics & IMAGE_SCN_MEM_WRITE) == 0) continue;
-        const size_t size = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
-        if (size < 0x100) continue;
-
-        const uintptr_t start = base + sec->VirtualAddress;
-        const uintptr_t end = start + size - 0x18;
-        for (uintptr_t cur = start; cur <= end; cur += 8) {
-            if (IsValidFNamePoolCandidate(cur)) return reinterpret_cast<FNamePoolHeader*>(cur);
-        }
-    }
-    return nullptr;
+    const uintptr_t found = ScanWritableSections(
+        0x100,
+        0x18,
+        [](uintptr_t cur) { return IsValidFNamePoolCandidate(cur, true); }
+    );
+    return reinterpret_cast<FNamePoolHeader*>(found);
 }
 
-static uint32_t GetFNameCompIdx(const SDK::FName& name) {
+static inline uint32_t GetFNameCompIdx(const SDK::FName& name) {
     uint32_t compIdx = 0;
     std::memcpy(&compIdx, &name, sizeof(uint32_t));
     return compIdx;
 }
 
-// Zero-allocation FName comparison
-static bool FNameEquals(const SDK::FName& name, const char* target, size_t targetLen) {
-    if (!g_namePool) return false;
+struct FNameEntryView {
+    const uint8_t* data = nullptr;
+    uint16_t len = 0;
+    bool isWide = false;
+};
+
+static inline bool ReadFNameEntry(const SDK::FName& name, FNameEntryView* out) {
+    if (!g_namePool || !out) return false;
 
     const uint32_t compIdx = GetFNameCompIdx(name);
     const uint32_t blockIdx = compIdx >> 16;
     const uint32_t byteOffset = (compIdx & 0xFFFFu) * 2u;
-    if (blockIdx >= 8192 || blockIdx > g_namePool->CurrentBlock) return false;
+    const uint32_t curBlock = g_namePool->CurrentBlock;
+    if (blockIdx >= 8192 || blockIdx > curBlock) return false;
+
+    const uint32_t maxBlockBytes = (blockIdx == curBlock) ? g_namePool->CurrentByteCursor : 0x20000u;
+    if (byteOffset + 2u > maxBlockBytes) return false;
 
     const uint8_t* block = g_namePool->Blocks[blockIdx];
     if (!IsLikelyValidPtr(block)) return false;
@@ -1838,67 +2214,45 @@ static bool FNameEquals(const SDK::FName& name, const char* target, size_t targe
     const uint16_t header = *reinterpret_cast<const uint16_t*>(entry);
     const bool isWide = (header & 1u) != 0;
     const uint16_t len = header >> 6;
-    if (len != targetLen) return false;
+    const uint32_t byteLen = static_cast<uint32_t>(len) * (isWide ? 2u : 1u);
+    if (byteOffset + 2u + byteLen > maxBlockBytes) return false;
 
-    if (!isWide) return std::memcmp(entry + 2, target, targetLen) == 0;
+    out->data = entry + 2;
+    out->len = len;
+    out->isWide = isWide;
+    return true;
+}
 
-    const auto* wideChars = reinterpret_cast<const wchar_t*>(entry + 2);
+// Zero-allocation FName comparison
+static bool FNameEquals(const SDK::FName& name, const char* target, size_t targetLen) {
+    FNameEntryView view{};
+    if (!ReadFNameEntry(name, &view) || view.len != targetLen) return false;
+    if (!view.isWide) return std::memcmp(view.data, target, targetLen) == 0;
+
+    const auto* wideChars = reinterpret_cast<const wchar_t*>(view.data);
     for (size_t i = 0; i < targetLen; ++i) {
-        if (static_cast<char>(wideChars[i] & 0xFF) != target[i]) return false;
+        if (wideChars[i] != static_cast<wchar_t>(static_cast<unsigned char>(target[i]))) return false;
     }
     return true;
 }
 
 static bool FNameStartsWith(const SDK::FName& name, const char* prefix, size_t prefixLen) {
-    if (!g_namePool) return false;
+    FNameEntryView view{};
+    if (!ReadFNameEntry(name, &view) || view.len < prefixLen) return false;
+    if (!view.isWide) return std::memcmp(view.data, prefix, prefixLen) == 0;
 
-    const uint32_t compIdx = GetFNameCompIdx(name);
-    const uint32_t blockIdx = compIdx >> 16;
-    const uint32_t byteOffset = (compIdx & 0xFFFFu) * 2u;
-    if (blockIdx >= 8192 || blockIdx > g_namePool->CurrentBlock) return false;
-
-    const uint8_t* block = g_namePool->Blocks[blockIdx];
-    if (!IsLikelyValidPtr(block)) return false;
-
-    const uint8_t* entry = block + byteOffset;
-    const uint16_t header = *reinterpret_cast<const uint16_t*>(entry);
-    const bool isWide = (header & 1u) != 0;
-    const uint16_t len = header >> 6;
-    if (len < prefixLen) return false;
-
-    if (!isWide) return std::memcmp(entry + 2, prefix, prefixLen) == 0;
-
-    const auto* wideChars = reinterpret_cast<const wchar_t*>(entry + 2);
+    const auto* wideChars = reinterpret_cast<const wchar_t*>(view.data);
     for (size_t i = 0; i < prefixLen; ++i) {
-        if (static_cast<char>(wideChars[i] & 0xFF) != prefix[i]) return false;
+        if (wideChars[i] != static_cast<wchar_t>(static_cast<unsigned char>(prefix[i]))) return false;
     }
     return true;
 }
 
 static std::string ResolveFName(const SDK::FName& name) {
-    if (!g_namePool) return {};
-    const uint32_t compIdx = GetFNameCompIdx(name);
-
-    const uint32_t blockIdx = compIdx >> 16;
-    const uint32_t byteOffset = (compIdx & 0xFFFFu) * 2u;
-    if (blockIdx >= 8192 || blockIdx > g_namePool->CurrentBlock) return {};
-
-    const uint8_t* block = g_namePool->Blocks[blockIdx];
-    if (!IsLikelyValidPtr(block)) return {};
-
-    const uint8_t* entry = block + byteOffset;
-    const uint16_t header = *reinterpret_cast<const uint16_t*>(entry);
-    const bool isWide = (header & 1u) != 0;
-    const uint16_t len = header >> 6;
-    if (len == 0 || len > 1024) return {};
-
-    if (!isWide) return std::string(reinterpret_cast<const char*>(entry + 2), len);
-
-    std::string narrow;
-    narrow.reserve(len);
-    const auto* wideChars = reinterpret_cast<const wchar_t*>(entry + 2);
-    for (uint16_t i = 0; i < len; ++i) narrow.push_back(static_cast<char>(wideChars[i] & 0xFF));
-    return narrow;
+    FNameEntryView view{};
+    if (!ReadFNameEntry(name, &view) || view.len == 0 || view.len > 1024) return {};
+    if (!view.isWide) return std::string(reinterpret_cast<const char*>(view.data), view.len);
+    return WideToUtf8(reinterpret_cast<const wchar_t*>(view.data), static_cast<int>(view.len));
 }
 
 static std::string GetObjName(const SDK::UObject* obj) {
@@ -1924,20 +2278,58 @@ static bool ObjNameStartsWith(const SDK::UObject* obj, const char(&prefix)[N]) {
     return false;
 }
 
+static bool FNameStartsWithAsciiI(const SDK::FName& name, const char* prefix, size_t prefixLen) {
+    FNameEntryView view{};
+    if (!ReadFNameEntry(name, &view) || view.len < prefixLen) return false;
+
+    auto lowerAscii = [](unsigned char c) -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+        };
+
+    if (!view.isWide) {
+        for (size_t i = 0; i < prefixLen; ++i) {
+            if (lowerAscii(view.data[i]) != lowerAscii(static_cast<unsigned char>(prefix[i]))) return false;
+        }
+        return true;
+    }
+
+    const auto* wideChars = reinterpret_cast<const wchar_t*>(view.data);
+    for (size_t i = 0; i < prefixLen; ++i) {
+        if (static_cast<uint32_t>(wideChars[i]) > 0x7Fu) return false;
+        if (lowerAscii(static_cast<unsigned char>(wideChars[i])) !=
+            lowerAscii(static_cast<unsigned char>(prefix[i]))) return false;
+    }
+    return true;
+}
+
+template <size_t N>
+static bool ObjNameStartsWithAsciiI(const SDK::UObject* obj, const char(&prefix)[N]) {
+    if (!obj) return false;
+    if (g_namePool) return FNameStartsWithAsciiI(obj->Name, prefix, N - 1);
+    if (g_gobjectsMatchedStatic) {
+        return ToLowerAscii(obj->GetName()).rfind(ToLowerAscii(std::string(prefix, N - 1)), 0) == 0;
+    }
+    return false;
+}
+
 static void InsertWidgetNameId(uint32_t compIdx, uint8_t tag) {
     if (compIdx == 0) return;
     uint32_t slot = (compIdx * 2654435761u) & 127u;
-    while (g_widgetNameTable[slot].compIdx != 0 && g_widgetNameTable[slot].compIdx != compIdx) {
+    for (uint32_t n = 0; n < 128u; ++n) {
+        if (g_widgetNameTable[slot].compIdx == 0 || g_widgetNameTable[slot].compIdx == compIdx) {
+            g_widgetNameTable[slot].compIdx = compIdx;
+            g_widgetNameTable[slot].tag = tag;
+            return;
+        }
         slot = (slot + 1u) & 127u;
     }
-    g_widgetNameTable[slot].compIdx = compIdx;
-    g_widgetNameTable[slot].tag = tag;
 }
 
 static inline uint8_t LookupWidgetNameTag(uint32_t compIdx) {
     if (compIdx == 0) return WT_None;
     uint32_t slot = (compIdx * 2654435761u) & 127u;
-    while (g_widgetNameTable[slot].compIdx != 0) {
+    for (uint32_t n = 0; n < 128u; ++n) {
+        if (g_widgetNameTable[slot].compIdx == 0) return WT_None;
         if (g_widgetNameTable[slot].compIdx == compIdx) return g_widgetNameTable[slot].tag;
         slot = (slot + 1u) & 127u;
     }
@@ -1952,12 +2344,10 @@ static void EnsureCachedNameIds() {
         struct ConvStringToNameParams {
             SDK::FString InString;
             SDK::FName ReturnValue;
+            uint8_t ExtraPad[0x20];
         } params{};
         params.InString = SDK::FString(s);
-        const auto origFlags = g_convStringToNameFunc->FunctionFlags;
-        g_convStringToNameFunc->FunctionFlags |= 0x400;
-        oProcessEvent(g_kismetStringLibCDO, g_convStringToNameFunc, &params);
-        g_convStringToNameFunc->FunctionFlags = origFlags;
+        CallEngineFunc(g_kismetStringLibCDO, g_convStringToNameFunc, &params);
         return GetFNameCompIdx(params.ReturnValue);
         };
 
@@ -2018,11 +2408,29 @@ static void EnsureCachedNameIds() {
     g_nameIdsInitialized = true;
 }
 
-static inline bool IsSetZoneChainVisFunc(const SDK::UFunction* fn) {
+static inline bool IsCachedFuncName(const SDK::UFunction* fn, const std::atomic<uint32_t>& cachedIdx) {
     if (!fn) return false;
-    const uint32_t cached = g_setZoneChainVisNameIdx.load(std::memory_order_relaxed);
+    const uint32_t cached = cachedIdx.load(std::memory_order_relaxed);
     return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
 }
+
+static inline bool IsSetZoneChainVisFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_setZoneChainVisNameIdx); }
+static inline bool IsConstructFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_constructNameIdx); }
+static inline bool IsDestructFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_destructNameIdx); }
+static inline bool IsSetFighterNameTex2Func(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_setFighterNameTex2NameIdx); }
+static inline bool IsMakuaiOnSetPlayerInfoFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_makuaiOnSetPlayerInfoNameIdx); }
+static inline bool IsMakuaiSetPlayerNameFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_makuaiSetPlayerNameIdx); }
+static inline bool IsSetPlatformIconFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_setPlatformIconNameIdx); }
+static inline bool IsSetRankFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_setRankNameIdx); }
+static inline bool IsSetRankNoticeFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_setRankNoticeNameIdx); }
+static inline bool IsResultNewSetMenuSideFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_resultNewSetMenuSideNameIdx); }
+static inline bool IsResultNewSetFighterIconFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_resultNewSetFighterIconNameIdx); }
+static inline bool IsResultNewSetIsGhostFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_resultNewSetIsGhostNameIdx); }
+static inline bool IsMainMenuInitPlayerInfoFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_mainMenuInitPlayerInfoNameIdx); }
+static inline bool IsPlayerMatchSetBattleGroupFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_pmSetBattleGroupNameIdx); }
+static inline bool IsPlayerMatchListShowFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_pmListShowNameIdx); }
+static inline bool IsSessionListSetDatasFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_sessionListSetDatasNameIdx); }
+static inline bool IsOnListItemObjectSetFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_onListItemObjectSetNameIdx); }
 
 static inline bool IsOnlineIdSetterFunc(const SDK::UFunction* fn) {
     if (!fn) return false;
@@ -2032,120 +2440,12 @@ static inline bool IsOnlineIdSetterFunc(const SDK::UFunction* fn) {
     return (id1 != 0 && idx == id1) || (id2 != 0 && idx == id2);
 }
 
-static inline bool IsConstructFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_constructNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsDestructFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_destructNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsSetFighterNameTex2Func(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_setFighterNameTex2NameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsMakuaiOnSetPlayerInfoFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_makuaiOnSetPlayerInfoNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsMakuaiSetPlayerNameFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_makuaiSetPlayerNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsSetPlatformIconFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_setPlatformIconNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsUpdateButtonFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_updateButtonNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsPlayAnimInFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_playAnimInNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsSetRankFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_setRankNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsSetRankNoticeFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_setRankNoticeNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsResultNewSetMenuSideFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_resultNewSetMenuSideNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsResultNewSetFighterIconFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_resultNewSetFighterIconNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsResultNewSetIsGhostFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_resultNewSetIsGhostNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsMainMenuInitPlayerInfoFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_mainMenuInitPlayerInfoNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
 static inline bool IsPlayerMatchSinglePlayerFunc(const SDK::UFunction* fn) {
     if (!fn) return false;
     const uint32_t idx = GetFNameCompIdx(fn->Name);
     const uint32_t idAdd = g_pmAddPlayerNameIdx.load(std::memory_order_relaxed);
     const uint32_t idMove = g_pmMoveGroupNameIdx.load(std::memory_order_relaxed);
     return (idAdd != 0 && idx == idAdd) || (idMove != 0 && idx == idMove);
-}
-
-static inline bool IsPlayerMatchSetBattleGroupFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_pmSetBattleGroupNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsPlayerMatchListShowFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_pmListShowNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsSessionListSetDatasFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_sessionListSetDatasNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
-}
-
-static inline bool IsOnListItemObjectSetFunc(const SDK::UFunction* fn) {
-    if (!fn) return false;
-    const uint32_t cached = g_onListItemObjectSetNameIdx.load(std::memory_order_relaxed);
-    return cached != 0 && GetFNameCompIdx(fn->Name) == cached;
 }
 
 static bool HasMissingRuntimeRefs() {
@@ -2163,7 +2463,8 @@ static bool HasMissingRuntimeRefs() {
         !g_getLocalizeTextFunc || !g_getCharShortNameTextIdFunc || !g_getCharStringIdFunc ||
         !g_getFighterNameFunc || !g_makuaiClass || !g_resultNewClass ||
         !g_battleResultRankClass || !g_battleResultClass || !g_appearStageClass ||
-        !g_dialogClass || !g_akAudioEventClass ||
+        !g_dialogClass || !g_dialogIsPlayAnimInFunc || !g_dialogInvokeDecideFunc ||
+        !g_akAudioEventClass || !g_akLoadDataFunc || !g_akUnloadDataFunc ||
         !g_akPostEventFunc || !g_akPostEventAtLocFunc ||
         !g_akPostEventByNameFunc || !g_akPostEventAtLocByNameFunc ||
         !g_akObjPostAkEventFunc || !g_akObjPostAkEventAsyncFunc ||
@@ -2173,6 +2474,10 @@ static bool HasMissingRuntimeRefs() {
         !g_mainMenuClass || !g_playerMatchRoomClass ||
         !g_playerMatchListClass || !g_sessionListClass;
 }
+
+static ULONGLONG g_lastRuntimeRefRetryTick = 0;
+static int g_runtimeRefRetryCount = 0;
+static constexpr int kMaxRuntimeRefRetries = 10;
 
 static void RefreshMissingRuntimeRefs() {
     if (!g_gobjects || !HasMissingRuntimeRefs()) return;
@@ -2288,6 +2593,12 @@ static void RefreshMissingRuntimeRefs() {
             else if (!g_resultNewSetIsGhostFunc && ObjNameEquals(obj, "SetIsGhost") && ObjNameEquals(obj->Outer, "PolarisUMGResultNew")) {
                 g_resultNewSetIsGhostFunc = static_cast<SDK::UFunction*>(obj);
             }
+            else if (!g_akLoadDataFunc && ObjNameEquals(obj, "LoadData") && ObjNameEquals(obj->Outer, "AkAudioType")) {
+                g_akLoadDataFunc = static_cast<SDK::UFunction*>(obj);
+            }
+            else if (!g_akUnloadDataFunc && ObjNameEquals(obj, "UnloadData") && ObjNameEquals(obj->Outer, "AkAudioType")) {
+                g_akUnloadDataFunc = static_cast<SDK::UFunction*>(obj);
+            }
             else if (!g_akPostEventFunc && ObjNameEquals(obj, "PostEvent") && ObjNameEquals(obj->Outer, "AkGameplayStatics")) {
                 g_akPostEventFunc = static_cast<SDK::UFunction*>(obj);
             }
@@ -2328,19 +2639,21 @@ static void RefreshMissingRuntimeRefs() {
             else if (!g_profileLibCDO && ObjNameEquals(obj->Class, "ProfileBlueprintFunctionLibrary")) g_profileLibCDO = obj;
             else if (!g_hudViewerCDO && ObjNameEquals(obj->Class, "PolarisUMGHudViewer")) g_hudViewerCDO = obj;
         }
+
+        if (!HasMissingRuntimeRefs()) break;
     }
 }
 
 static bool ResolveUnrealRuntime(void** outProcessEventAddr) {
     if (!g_gobjects) g_gobjects = FindGObjects();
     if (!g_gobjects) {
-        std::snprintf(g_resolverStatus, sizeof(g_resolverStatus), "Failed: GObjects not found");
+        SetResolverStatus("Failed: GObjects not found");
         return false;
     }
 
     if (!g_namePool) g_namePool = FindFNamePool();
     if (!g_namePool && !g_gobjectsMatchedStatic) {
-        std::snprintf(g_resolverStatus, sizeof(g_resolverStatus), "Failed: FNamePool not found");
+        SetResolverStatus("Failed: FNamePool not found");
         return false;
     }
 
@@ -2399,6 +2712,8 @@ static bool ResolveUnrealRuntime(void** outProcessEventAddr) {
     g_resultNewSetIsGhostFunc = nullptr;
 
     g_akAudioEventClass = nullptr;
+    g_akLoadDataFunc = nullptr;
+    g_akUnloadDataFunc = nullptr;
     g_akPostEventFunc = nullptr;
     g_akPostEventAtLocFunc = nullptr;
     g_akPostEventByNameFunc = nullptr;
@@ -2409,17 +2724,19 @@ static bool ResolveUnrealRuntime(void** outProcessEventAddr) {
     g_akPostEventAtLocAsyncFunc = nullptr;
     g_polarisKeyOnFromActorFunc = nullptr;
     g_polarisKeyOnFromAkCompFunc = nullptr;
+    g_lastRuntimeRefRetryTick = 0;
+    g_runtimeRefRetryCount = 0;
 
     RefreshMissingRuntimeRefs();
 
     if (!g_widgetClass || !g_setVisibilityFunc || !g_setRenderOpacityFunc) {
-        std::snprintf(g_resolverStatus, sizeof(g_resolverStatus), "Failed: Core UMG classes/functions not found");
+        SetResolverStatus("Failed: Core UMG classes/functions not found");
         return false;
     }
 
     void** vtable = *reinterpret_cast<void***>(g_widgetClass);
     if (!IsReadableMemory(vtable, (static_cast<size_t>(SDK::Offsets::ProcessEventIdx) + 1) * sizeof(void*))) {
-        std::snprintf(g_resolverStatus, sizeof(g_resolverStatus), "Failed: ProcessEvent vtable invalid");
+        SetResolverStatus("Failed: ProcessEvent vtable invalid");
         return false;
     }
 
@@ -2458,7 +2775,7 @@ static void __fastcall SharedProcessEventDispatch(SDK::UObject* obj, SDK::UFunct
     SharedProcessEventBus* bus = g_peBus;
     if (!bus || !bus->originalProcessEvent) return;
 
-    const LONG count = InterlockedCompareExchange(&bus->callbackCount, 0, 0);
+    const LONG count = ReadAcquire(&bus->callbackCount);
     for (LONG i = 0; i < count && i < 32; ++i) {
         SharedPeCallbackFn cb = bus->callbacks[i];
         if (cb && cb(obj, fn, params, bus->originalProcessEvent)) {
@@ -2477,14 +2794,22 @@ static bool AttachToSharedProcessEventBus(
     MH_STATUS* outStatus
 ) {
     if (!hwnd || !peAddr || !cb) return false;
-    if (hInitMutex) WaitForSingleObject(hInitMutex, INFINITE);
+    bool locked = false;
+    if (hInitMutex) {
+        const DWORD wr = WaitForSingleObject(hInitMutex, 15000);
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) locked = true;
+        else return false;
+    }
 
     bool ok = false;
     bool isHost = false;
     MH_STATUS st = MH_OK;
 
     auto* bus = reinterpret_cast<SharedProcessEventBus*>(GetPropW(hwnd, kPeBusPropName));
-    if (!bus || bus->magic != kPeBusMagic || bus->version != kPeBusVersion) {
+    const bool validExisting = bus && IsReadableMemory(bus, sizeof(SharedProcessEventBus)) &&
+        bus->magic == kPeBusMagic && bus->version == kPeBusVersion && bus->originalProcessEvent != nullptr;
+
+    if (!validExisting) {
         bus = static_cast<SharedProcessEventBus*>(
             HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(SharedProcessEventBus))
             );
@@ -2493,18 +2818,23 @@ static bool AttachToSharedProcessEventBus(
             bus->version = kPeBusVersion;
             g_peBus = bus;
 
-            st = MH_CreateHook(peAddr, &SharedProcessEventDispatch,
+            bool hookCreated = false;
+            st = MH_CreateHook(peAddr, reinterpret_cast<void*>(&SharedProcessEventDispatch),
                 reinterpret_cast<void**>(&bus->originalProcessEvent));
             if (st == MH_OK) {
+                hookCreated = true;
                 st = MH_EnableHook(peAddr);
             }
 
-            if (st == MH_OK) {
-                SetPropW(hwnd, kPeBusPropName, reinterpret_cast<HANDLE>(bus));
+            if (st == MH_OK && SetPropW(hwnd, kPeBusPropName, reinterpret_cast<HANDLE>(bus))) {
                 isHost = true;
                 ok = true;
             }
             else {
+                if (hookCreated) {
+                    MH_DisableHook(peAddr);
+                    MH_RemoveHook(peAddr);
+                }
                 g_peBus = nullptr;
                 HeapFree(GetProcessHeap(), 0, bus);
                 bus = nullptr;
@@ -2518,7 +2848,7 @@ static bool AttachToSharedProcessEventBus(
 
     if (ok && bus) {
         oProcessEvent = bus->originalProcessEvent;
-        const LONG count = bus->callbackCount;
+        const LONG count = ReadAcquire(&bus->callbackCount);
         bool alreadyRegistered = false;
         for (LONG i = 0; i < count && i < 32; ++i) {
             if (bus->callbacks[i] == cb) {
@@ -2538,7 +2868,7 @@ static bool AttachToSharedProcessEventBus(
         }
     }
 
-    if (hInitMutex) ReleaseMutex(hInitMutex);
+    if (locked) ReleaseMutex(hInitMutex);
     if (outIsHost) *outIsHost = isHost;
     if (outStatus) *outStatus = st;
     return ok;
@@ -2579,7 +2909,7 @@ static std::wstring FStringToWide(const SDK::FString& fstr) {
     static_assert(sizeof(SDK::FString) >= sizeof(RawFString), "Unexpected SDK::FString layout");
     std::memcpy(&raw, &fstr, sizeof(RawFString));
 
-    if (!IsLikelyValidPtr(raw.Data) || raw.Num <= 1 || raw.Num > 512) return {};
+    if (!IsLikelyValidPtr(raw.Data) || raw.Num <= 1 || raw.Num > 2048) return {};
 
     int wlen = raw.Num;
     while (wlen > 0 && raw.Data[wlen - 1] == L'\0') --wlen;
@@ -2587,32 +2917,19 @@ static std::wstring FStringToWide(const SDK::FString& fstr) {
     return std::wstring(raw.Data, static_cast<size_t>(wlen));
 }
 
-static std::string WideToUtf8(const std::wstring& wide) {
-    if (wide.empty()) return {};
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) return {};
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
-    return out;
-}
-
 static std::string FStringToUtf8(const SDK::FString& fstr) {
     return WideToUtf8(FStringToWide(fstr));
 }
 
-static void CallNativeStatic(SDK::UObject* cdo, SDK::UFunction* fn, void* params) {
-    if (!cdo || !fn || !oProcessEvent) return;
-    const auto origFlags = fn->FunctionFlags;
-    fn->FunctionFlags |= 0x400; // FUNC_Native
-    oProcessEvent(cdo, fn, params);
-    fn->FunctionFlags = origFlags;
+static inline void CallNativeStatic(SDK::UObject* cdo, SDK::UFunction* fn, void* params) {
+    CallEngineFunc(cdo, fn, params);
 }
 
 static bool IsPolarisLocalizeReady() {
     if (!g_polarisTextLibCDO || !g_isLocalizeReadyFunc || !oProcessEvent) return true;
     struct IsLocalizeReadyParams {
         bool ReturnValue;
-        uint8_t Pad[0x7]{};
+        uint8_t ExtraPad[0x1F]{};
     } params{};
     CallNativeStatic(g_polarisTextLibCDO, g_isLocalizeReadyFunc, &params);
     return params.ReturnValue;
@@ -2699,6 +3016,7 @@ static void PopulateFirstRankTemplatesOnGameThread() {
         struct GetLocalizeTextParams {
             SDK::FString ID;
             SDK::FText ReturnValue;
+            uint8_t ExtraPad[0x20]{};
         } locParams{};
         locParams.ID = SDK::FString(wideId);
         CallNativeStatic(g_polarisUmgLibCDO, g_getLocalizeTextFunc, &locParams);
@@ -2706,6 +3024,7 @@ static void PopulateFirstRankTemplatesOnGameThread() {
         struct ConvTextToStringParams {
             SDK::FText InText;
             SDK::FString ReturnValue;
+            uint8_t ExtraPad[0x20]{};
         } convParams{};
         convParams.InText = locParams.ReturnValue;
         CallNativeStatic(g_kismetTextLibCDO, g_convTextToStringFunc, &convParams);
@@ -2766,7 +3085,8 @@ static void AutoPopulateCharacterCodesOnGameThread(bool forceProbe) {
             ((g_profileLibCDO && g_getCharStringIdFunc) || (g_hudViewerCDO && g_getFighterNameFunc));
         };
 
-    if (!checkHasNameLookup()) {
+    if (!checkHasNameLookup() && (forceProbe || g_runtimeRefRetryCount < kMaxRuntimeRefRetries)) {
+        if (!forceProbe) ++g_runtimeRefRetryCount;
         RefreshMissingRuntimeRefs();
     }
 
@@ -2793,6 +3113,7 @@ static void AutoPopulateCharacterCodesOnGameThread(bool forceProbe) {
             int32_t fighter_id;
             uint8_t Pad_4[0x4]{};
             SDK::FString ReturnValue;
+            uint8_t ExtraPad[0x20]{};
         } textIdParams{};
         textIdParams.fighter_id = fighterId;
         CallNativeStatic(g_profileLibCDO, g_getCharShortNameTextIdFunc, &textIdParams);
@@ -2809,6 +3130,7 @@ static void AutoPopulateCharacterCodesOnGameThread(bool forceProbe) {
                 bool is_upper;
                 uint8_t Pad_5[0x3]{};
                 SDK::FString ReturnValue;
+                uint8_t ExtraPad[0x20]{};
             } strIdParams{};
             strIdParams.fighter_id = fighterId;
             strIdParams.is_upper = false;
@@ -2822,6 +3144,7 @@ static void AutoPopulateCharacterCodesOnGameThread(bool forceProbe) {
                 uint8_t Pad_4[0x4]{};
                 SDK::FString old_name;
                 SDK::FString new_name;
+                uint8_t ExtraPad[0x20]{};
             } fighterNameParams{};
             fighterNameParams.fighter_id = fighterId;
             CallNativeStatic(g_hudViewerCDO, g_getFighterNameFunc, &fighterNameParams);
@@ -2842,6 +3165,7 @@ static void AutoPopulateCharacterCodesOnGameThread(bool forceProbe) {
             struct GetLocalizeTextParams {
                 SDK::FString ID;
                 SDK::FText ReturnValue;
+                uint8_t ExtraPad[0x20]{};
             } locParams{};
             locParams.ID = SDK::FString(wideTextId.c_str());
             CallNativeStatic(g_polarisUmgLibCDO, g_getLocalizeTextFunc, &locParams);
@@ -2849,6 +3173,7 @@ static void AutoPopulateCharacterCodesOnGameThread(bool forceProbe) {
             struct ConvTextToStringParams {
                 SDK::FText InText;
                 SDK::FString ReturnValue;
+                uint8_t ExtraPad[0x20]{};
             } convParams{};
             convParams.InText = locParams.ReturnValue;
             CallNativeStatic(g_kismetTextLibCDO, g_convTextToStringFunc, &convParams);
@@ -2886,9 +3211,7 @@ static void AutoPopulateCharacterCodesOnGameThread(bool forceProbe) {
         g_applyRequested.store(true, std::memory_order_release);
     }
     else if (forceProbe) {
-        if (locReady) {
-            g_autoCharScanDone.store(true, std::memory_order_relaxed);
-        }
+        // Keep g_autoCharScanDone false so automatic retries still succeed once localization loads
         g_charScanUiState.store(
             static_cast<int>(locReady ? CharScanUiState::ZeroResolved : CharScanUiState::LocNotReady),
             std::memory_order_relaxed
@@ -2920,16 +3243,23 @@ struct CachedObjRef {
 
 static inline CachedObjRef MakeCachedObjRef(SDK::UObject* obj) {
     CachedObjRef ref{};
-    if (!IsLikelyValidPtr(obj)) return ref;
+    if (!IsLikelyValidUObjectPtr(obj)) return ref;
     ref.ptr = obj;
     ref.index = obj->Index;
     return ref;
 }
 
 static inline bool IsCachedRefLive(const CachedObjRef& ref) {
-    if (!ref.ptr || ref.index < 0 || !g_gobjects) return false;
+    if (!IsLikelyValidUObjectPtr(ref.ptr) || ref.index < 0 || !g_gobjects) return false;
     if (ref.index >= g_gobjects->Num()) return false;
-    return g_gobjects->GetByIndex(ref.index) == ref.ptr;
+    if (g_gobjects->GetByIndex(ref.index) != ref.ptr) return false;
+    if (!IsLikelyValidUObjectPtr(ref.ptr->Class)) return false;
+    const SDK::UObject* cur = ref.ptr;
+    for (int d = 0; d < 8 && IsLikelyValidUObjectPtr(cur); ++d) {
+        if ((static_cast<uint32_t>(cur->Flags) & kDestroyedObjFlags) != 0) return false;
+        cur = cur->Outer;
+    }
+    return true;
 }
 
 static bool HasAncestorObjectFast(const SDK::UObject* obj, const SDK::UObject* ancestor, int maxDepth = 10) {
@@ -3002,14 +3332,10 @@ static bool GetWidgetVis(SDK::UObject* obj, SDK::ESlateVisibility* outVis) {
 
     struct GetVisParams {
         SDK::ESlateVisibility ReturnValue;
-        uint8_t Pad[7]{};
+        uint8_t ExtraPad[0x1F]{};
     } params{};
 
-    const auto origFlags = g_getVisibilityFunc->FunctionFlags;
-    g_getVisibilityFunc->FunctionFlags |= 0x400;
-    oProcessEvent(obj, g_getVisibilityFunc, &params);
-    g_getVisibilityFunc->FunctionFlags = origFlags;
-
+    CallEngineFunc(obj, g_getVisibilityFunc, &params);
     *outVis = params.ReturnValue;
     return true;
 }
@@ -3018,10 +3344,12 @@ static void SetWidgetVisRaw(SDK::UObject* obj, SDK::ESlateVisibility vis) {
     if (!IsLikelyValidPtr(obj) || !g_widgetClass || !g_setVisibilityFunc || !oProcessEvent) return;
     if (!IsLikelyValidPtr(obj->Class) || obj->IsDefaultObject() || !obj->IsA(g_widgetClass)) return;
 
-    const auto origFlags = g_setVisibilityFunc->FunctionFlags;
-    g_setVisibilityFunc->FunctionFlags |= 0x400;
-    oProcessEvent(obj, g_setVisibilityFunc, &vis);
-    g_setVisibilityFunc->FunctionFlags = origFlags;
+    struct SetVisParams {
+        SDK::ESlateVisibility InVisibility;
+        uint8_t ExtraPad[0x1F]{};
+    } params{};
+    params.InVisibility = vis;
+    CallEngineFunc(obj, g_setVisibilityFunc, &params);
 }
 
 // Hides a widget only if currently visible, saving its original ESlateVisibility so placeholders
@@ -3060,10 +3388,30 @@ static void SetWidgetOpacity(SDK::UObject* obj, float opacity) {
     if (!IsLikelyValidPtr(obj) || !g_widgetClass || !g_setRenderOpacityFunc || !oProcessEvent) return;
     if (!IsLikelyValidPtr(obj->Class) || obj->IsDefaultObject() || !obj->IsA(g_widgetClass)) return;
 
-    const auto origFlags = g_setRenderOpacityFunc->FunctionFlags;
-    g_setRenderOpacityFunc->FunctionFlags |= 0x400;
-    oProcessEvent(obj, g_setRenderOpacityFunc, &opacity);
-    g_setRenderOpacityFunc->FunctionFlags = origFlags;
+    struct SetOpacityParams {
+        float InOpacity;
+        uint8_t ExtraPad[0x1C]{};
+    } params{};
+    params.InOpacity = opacity;
+    CallEngineFunc(obj, g_setRenderOpacityFunc, &params);
+}
+
+// Fast-path guard: avoids redundant SetRenderOpacity calls when widget is already Hidden/Collapsed
+static void HideWidgetWithZeroOpacityIfVisible(
+    SDK::UObject* obj,
+    std::unordered_map<uintptr_t, SDK::ESlateVisibility>& savedMap
+) {
+    if (!IsLikelyValidPtr(obj)) return;
+    SDK::ESlateVisibility curVis = SDK::ESlateVisibility::Visible;
+    if (GetWidgetVis(obj, &curVis) && IsVisHiddenOrCollapsed(curVis)) {
+        return;
+    }
+    const auto key = reinterpret_cast<uintptr_t>(obj);
+    if (savedMap.find(key) == savedMap.end()) {
+        savedMap[key] = curVis;
+    }
+    SetWidgetOpacity(obj, 0.0f);
+    SetWidgetVisRaw(obj, SDK::ESlateVisibility::Hidden);
 }
 
 static void SetCanvasSlotPosition(SDK::UObject* widget, double x, double y) {
@@ -3073,6 +3421,7 @@ static void SetCanvasSlotPosition(SDK::UObject* widget, double x, double y) {
     struct SlotAsCanvasSlotParams {
         SDK::UObject* Widget;
         SDK::UObject* ReturnValue;
+        uint8_t ExtraPad[0x20]{};
     } slotParams{};
     slotParams.Widget = widget;
 
@@ -3083,14 +3432,12 @@ static void SetCanvasSlotPosition(SDK::UObject* widget, double x, double y) {
 
     struct SetPosParams {
         SDK::FVector2D InPosition;
+        uint8_t ExtraPad[0x20]{};
     } posParams{};
     posParams.InPosition.X = static_cast<decltype(posParams.InPosition.X)>(x);
     posParams.InPosition.Y = static_cast<decltype(posParams.InPosition.Y)>(y);
 
-    const auto origPosFlags = g_canvasSlotSetPosFunc->FunctionFlags;
-    g_canvasSlotSetPosFunc->FunctionFlags |= 0x400;
-    oProcessEvent(slotParams.ReturnValue, g_canvasSlotSetPosFunc, &posParams);
-    g_canvasSlotSetPosFunc->FunctionFlags = origPosFlags;
+    CallEngineFunc(slotParams.ReturnValue, g_canvasSlotSetPosFunc, &posParams);
 }
 
 static bool EnsureMainTextureFName() {
@@ -3100,6 +3447,7 @@ static bool EnsureMainTextureFName() {
     struct ConvStringToNameParams {
         SDK::FString InString;
         SDK::FName ReturnValue;
+        uint8_t ExtraPad[0x20]{};
     } params{};
     params.InString = SDK::FString(L"MainTexture");
 
@@ -3116,21 +3464,18 @@ static SDK::UObject* GetTextureFromImageWidget(SDK::UObject* imgObj) {
 
     auto* img = static_cast<SDK::UImage*>(imgObj);
     SDK::UObject* resObj = img->Brush.ResourceObject;
-    if (!IsLikelyValidPtr(resObj)) return nullptr;
+    if (!IsLiveUObjectFast(resObj)) return nullptr;
 
-    if (g_matInstDynamicClass && IsLikelyValidPtr(resObj->Class) &&
-        resObj->IsA(g_matInstDynamicClass) && g_k2GetTexParamFunc && oProcessEvent && EnsureMainTextureFName()) {
+    if (g_matInstDynamicClass && resObj->IsA(g_matInstDynamicClass) &&
+        g_k2GetTexParamFunc && oProcessEvent && EnsureMainTextureFName()) {
         struct K2GetTexParamParams {
             SDK::FName ParameterName;
             SDK::UObject* ReturnValue;
+            uint8_t ExtraPad[0x20]{};
         } params{};
         params.ParameterName = g_mainTexFName;
 
-        const auto origFlags = g_k2GetTexParamFunc->FunctionFlags;
-        g_k2GetTexParamFunc->FunctionFlags |= 0x400;
-        oProcessEvent(resObj, g_k2GetTexParamFunc, &params);
-        g_k2GetTexParamFunc->FunctionFlags = origFlags;
-
+        CallEngineFunc(resObj, g_k2GetTexParamFunc, &params);
         return params.ReturnValue;
     }
     return resObj;
@@ -3153,6 +3498,7 @@ static bool EnsureRimColorFName() {
     struct ConvStringToNameParams {
         SDK::FString InString;
         SDK::FName ReturnValue;
+        uint8_t ExtraPad[0x20]{};
     } params{};
     params.InString = SDK::FString(L"Param_RimColor");
 
@@ -3169,8 +3515,7 @@ static SDK::UObject* GetImageDynamicMaterial(SDK::UObject* imgObj) {
 
     auto* img = static_cast<SDK::UImage*>(imgObj);
     SDK::UObject* resObj = img->Brush.ResourceObject;
-    if (!IsLikelyValidPtr(resObj) || !IsLikelyValidPtr(resObj->Class)) return nullptr;
-    if (!IsCachedRefLive(MakeCachedObjRef(resObj))) return nullptr;
+    if (!IsLiveUObjectFast(resObj)) return nullptr;
     if (!resObj->IsA(g_matInstDynamicClass)) return nullptr;
     return resObj;
 }
@@ -3183,14 +3528,11 @@ static bool GetMaterialVectorParam(SDK::UObject* mid, const SDK::FName& paramNam
         float G;
         float B;
         float A;
-        uint8_t ExtraPad[0x10]{};
+        uint8_t ExtraPad[0x20]{};
     } params{};
     params.ParameterName = paramName;
 
-    const auto origFlags = g_k2GetVecParamFunc->FunctionFlags;
-    g_k2GetVecParamFunc->FunctionFlags |= 0x400;
-    oProcessEvent(mid, g_k2GetVecParamFunc, &params);
-    g_k2GetVecParamFunc->FunctionFlags = origFlags;
+    CallEngineFunc(mid, g_k2GetVecParamFunc, &params);
 
     if (outR) *outR = params.R;
     if (outG) *outG = params.G;
@@ -3207,7 +3549,7 @@ static void SetMaterialVectorParam(SDK::UObject* mid, const SDK::FName& paramNam
         float G;
         float B;
         float A;
-        uint8_t ExtraPad[0x10]{};
+        uint8_t ExtraPad[0x20]{};
     } params{};
     params.ParameterName = paramName;
     params.R = r;
@@ -3215,10 +3557,7 @@ static void SetMaterialVectorParam(SDK::UObject* mid, const SDK::FName& paramNam
     params.B = b;
     params.A = a;
 
-    const auto origFlags = g_setVecParamFunc->FunctionFlags;
-    g_setVecParamFunc->FunctionFlags |= 0x400;
-    oProcessEvent(mid, g_setVecParamFunc, &params);
-    g_setVecParamFunc->FunctionFlags = origFlags;
+    CallEngineFunc(mid, g_setVecParamFunc, &params);
 }
 
 static bool ApplyRankBadgeAuraHide(SDK::UObject* imgObj) {
@@ -3268,8 +3607,7 @@ static SDK::UObject* FindCharacterNameTexture(const std::string& charCode) {
     for (int32_t i = 0; i < total; ++i) {
         SDK::UObject* obj = g_gobjects->GetByIndex(i);
         if (!IsLikelyValidPtr(obj) || !IsLikelyValidPtr(obj->Class) || obj->IsDefaultObject()) continue;
-        if (!ObjNameStartsWith(obj, "T_UI_HUD_Character_Name_") &&
-            !ObjNameStartsWith(obj, "t_ui_hud_character_name_")) {
+        if (!ObjNameStartsWithAsciiI(obj, "t_ui_hud_character_name_")) {
             continue;
         }
         if (ToLowerAscii(GetObjName(obj)) == targetLower) {
@@ -3312,14 +3650,10 @@ static void InvokeStopAnimation(SDK::UObject* userWidget, SDK::UObject* anim) {
 
     struct StopAnimParams {
         SDK::UObject* InAnimation;
-        uint8_t ExtraPad[0x18]{};
+        uint8_t ExtraPad[0x20]{};
     } params{};
     params.InAnimation = anim;
-
-    const auto origFlags = g_stopAnimationFunc->FunctionFlags;
-    g_stopAnimationFunc->FunctionFlags |= 0x400;
-    oProcessEvent(userWidget, g_stopAnimationFunc, &params);
-    g_stopAnimationFunc->FunctionFlags = origFlags;
+    CallEngineFunc(userWidget, g_stopAnimationFunc, &params);
 }
 
 static void InvokePlayAnimation(SDK::UObject* userWidget, SDK::UObject* anim, float startAtTime, int32_t numLoops) {
@@ -3337,7 +3671,7 @@ static void InvokePlayAnimation(SDK::UObject* userWidget, SDK::UObject* anim, fl
         bool bRestoreState;          // 0x18
         uint8_t Pad_19[7]{};         // 0x19
         SDK::UObject* ReturnValue;   // 0x20
-        uint8_t ExtraPad[0x18]{};
+        uint8_t ExtraPad[0x20]{};
     } params{};
     params.InAnimation = anim;
     params.StartAtTime = startAtTime;
@@ -3345,11 +3679,7 @@ static void InvokePlayAnimation(SDK::UObject* userWidget, SDK::UObject* anim, fl
     params.PlayMode = 0;
     params.PlaybackSpeed = 1.0f;
     params.bRestoreState = false;
-
-    const auto origFlags = g_playAnimationFunc->FunctionFlags;
-    g_playAnimationFunc->FunctionFlags |= 0x400;
-    oProcessEvent(userWidget, g_playAnimationFunc, &params);
-    g_playAnimationFunc->FunctionFlags = origFlags;
+    CallEngineFunc(userWidget, g_playAnimationFunc, &params);
 }
 
 static bool IsWidgetAnimPlaying(SDK::UObject* userWidget, SDK::UObject* anim) {
@@ -3361,14 +3691,10 @@ static bool IsWidgetAnimPlaying(SDK::UObject* userWidget, SDK::UObject* anim) {
         SDK::UObject* InAnimation;
         bool ReturnValue;
         uint8_t Pad_9[7]{};
-        uint8_t ExtraPad[0x10]{};
+        uint8_t ExtraPad[0x20]{};
     } params{};
     params.InAnimation = anim;
-
-    const auto origFlags = g_isAnimPlayingFunc->FunctionFlags;
-    g_isAnimPlayingFunc->FunctionFlags |= 0x400;
-    oProcessEvent(userWidget, g_isAnimPlayingFunc, &params);
-    g_isAnimPlayingFunc->FunctionFlags = origFlags;
+    CallEngineFunc(userWidget, g_isAnimPlayingFunc, &params);
     return params.ReturnValue;
 }
 
@@ -3376,15 +3702,13 @@ static bool HasImageResourceFast(SDK::UObject* imgObj) {
     if (!IsLikelyValidPtr(imgObj) || !g_imageClass) return false;
     if (!IsLikelyValidPtr(imgObj->Class) || imgObj->IsDefaultObject() || !imgObj->IsA(g_imageClass)) return false;
     auto* img = static_cast<SDK::UImage*>(imgObj);
-    return IsLikelyValidPtr(img->Brush.ResourceObject);
+    return IsLiveUObjectFast(img->Brush.ResourceObject);
 }
 
 static void InvokeSetOnlineId(SDK::UObject* playerHud, SDK::UFunction* fn, int32_t playerIndex, const std::string& utf8Id) {
     if (!playerHud || !fn || utf8Id.empty() || !oProcessEvent) return;
-    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8Id.c_str(), static_cast<int>(utf8Id.size()), nullptr, 0);
-    if (needed <= 0) return;
-    std::wstring wide(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8Id.c_str(), static_cast<int>(utf8Id.size()), wide.data(), needed);
+    const std::wstring wide = Utf8ToWide(utf8Id);
+    if (wide.empty()) return;
 
     struct SetOnlineIdParams {
         int32_t side;
@@ -3408,15 +3732,14 @@ static std::string ReadTextBlockUtf8(SDK::UObject* textBlock) {
 
     struct GetTextParams {
         SDK::FText ReturnValue;
+        uint8_t ExtraPad[0x20]{};
     } getParams{};
-    const auto origFlags = g_textBlockGetTextFunc->FunctionFlags;
-    g_textBlockGetTextFunc->FunctionFlags |= 0x400;
-    oProcessEvent(textBlock, g_textBlockGetTextFunc, &getParams);
-    g_textBlockGetTextFunc->FunctionFlags = origFlags;
+    CallEngineFunc(textBlock, g_textBlockGetTextFunc, &getParams);
 
     struct ConvTextToStringParams {
         SDK::FText InText;
         SDK::FString ReturnValue;
+        uint8_t ExtraPad[0x20]{};
     } convParams{};
     convParams.InText = getParams.ReturnValue;
     CallNativeStatic(g_kismetTextLibCDO, g_convTextToStringFunc, &convParams);
@@ -3448,10 +3771,8 @@ static void InvokeSetRawText(SDK::UObject* textBlock, const std::string& utf8, b
     SDK::UFunction* fn = GetCachedFunctionForObject(textBlock, "SetRawText", g_cachedFnSetRawText);
     if (!fn) return;
 
-    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (needed <= 0) return;
-    std::wstring wide(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), wide.data(), needed);
+    const std::wstring wide = Utf8ToWide(utf8);
+    if (wide.empty()) return;
 
     struct SetRawTextParams {
         SDK::FString RawText;
@@ -3468,10 +3789,8 @@ static void InvokeSetTextID(SDK::UObject* textBlock, const std::string& utf8Text
     SDK::UFunction* fn = GetCachedFunctionForObject(textBlock, "SetTextID", g_cachedFnSetTextId);
     if (!fn) return;
 
-    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8TextId.c_str(), static_cast<int>(utf8TextId.size()), nullptr, 0);
-    if (needed <= 0) return;
-    std::wstring wide(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8TextId.c_str(), static_cast<int>(utf8TextId.size()), wide.data(), needed);
+    const std::wstring wide = Utf8ToWide(utf8TextId);
+    if (wide.empty()) return;
 
     struct SetTextIdParams {
         SDK::FString textId_0;
@@ -3497,7 +3816,7 @@ struct DelayedTask {
     DelayedTaskKind kind;
     CachedObjRef target;
     ULONGLONG dueTick;
-    int targetPlayerSnapshot;
+    int retryStage = 0;
 };
 
 struct SavedVisSlot {
@@ -3506,7 +3825,6 @@ struct SavedVisSlot {
 };
 
 struct HideNameSideSavedVis {
-    SavedVisSlot name1;        // Rep_T_UI_HUD_Character_Name_L / R
     SavedVisSlot name2;        // Rep_T_UI_HUD_Character_Name_L2 / R2
     SavedVisSlot namePlate2;   // CH_Name_Plate2_L / R
     SavedVisSlot onlineIdText; // TB_OnlIneID_L2 / R2
@@ -3554,10 +3872,9 @@ static bool IsRankTextureObject(const SDK::UObject* texObj) {
         return true;
     }
 
-    const std::string lower = ToLowerAscii(GetObjName(texObj));
-    return lower.rfind("t_ui_cmn_rnk_", 0) == 0 ||
-        lower.rfind("t_ui_hud_rnk_", 0) == 0 ||
-        lower.rfind("t_ui_rnk_", 0) == 0;
+    return ObjNameStartsWithAsciiI(texObj, "t_ui_cmn_rnk_") ||
+        ObjNameStartsWithAsciiI(texObj, "t_ui_hud_rnk_") ||
+        ObjNameStartsWithAsciiI(texObj, "t_ui_rnk_");
 }
 
 static bool IsMenuRankImageWidget(SDK::UObject* imgObj) {
@@ -3719,8 +4036,7 @@ static void EnforceCachedBattleHidesFast() {
             ref.Clear();
             continue;
         }
-        SetWidgetOpacity(ref.ptr, 0.0f);
-        HideWidgetPreservingOrigVis(ref.ptr, g_battleSavedVis);
+        HideWidgetWithZeroOpacityIfVisible(ref.ptr, g_battleSavedVis);
     }
 
     for (int s = 0; s < 2; ++s) {
@@ -3731,8 +4047,7 @@ static void EnforceCachedBattleHidesFast() {
                     ref.Clear();
                 }
                 else {
-                    SetWidgetOpacity(ref.ptr, 0.0f);
-                    HideWidgetPreservingOrigVis(ref.ptr, g_battleSavedVis);
+                    HideWidgetWithZeroOpacityIfVisible(ref.ptr, g_battleSavedVis);
                 }
             }
         }
@@ -3744,8 +4059,7 @@ static void EnforceCachedBattleHidesFast() {
                     ref.Clear();
                 }
                 else {
-                    SetWidgetOpacity(ref.ptr, 0.0f);
-                    HideWidgetPreservingOrigVis(ref.ptr, g_battleSavedVis);
+                    HideWidgetWithZeroOpacityIfVisible(ref.ptr, g_battleSavedVis);
                 }
             }
         }
@@ -3757,8 +4071,7 @@ static void EnforceCachedBattleHidesFast() {
                     ref.Clear();
                 }
                 else {
-                    SetWidgetOpacity(ref.ptr, 0.0f);
-                    HideWidgetPreservingOrigVis(ref.ptr, g_battleSavedVis);
+                    HideWidgetWithZeroOpacityIfVisible(ref.ptr, g_battleSavedVis);
                 }
             }
         }
@@ -3774,8 +4087,7 @@ static void EnforceCachedBattleHidesFast() {
                 it = notices.erase(it);
             }
             else {
-                SetWidgetOpacity(it->ptr, 0.0f);
-                HideWidgetPreservingOrigVis(it->ptr, g_battleSavedVis);
+                HideWidgetWithZeroOpacityIfVisible(it->ptr, g_battleSavedVis);
                 ++it;
             }
         }
@@ -3786,9 +4098,7 @@ static void EnforceCachedBattleHidesFast() {
                 it = badges.erase(it);
             }
             else {
-                if (ApplyRankBadgeAuraHide(it->ptr)) {
-                    g_applyRequested.store(true, std::memory_order_release);
-                }
+                ApplyRankBadgeAuraHide(it->ptr);
                 ++it;
             }
         }
@@ -3819,8 +4129,7 @@ static void EnforceCachedBattleHidesFast() {
                 ref->Clear();
                 continue;
             }
-            SetWidgetOpacity(ref->ptr, 0.0f);
-            HideWidgetPreservingOrigVis(ref->ptr, g_battleSavedVis);
+            HideWidgetWithZeroOpacityIfVisible(ref->ptr, g_battleSavedVis);
         }
 
         const bool externalHideCharName = (g_lastSharedHudFlags & ((s == 0) ? SHF_HideCharNameL : SHF_HideCharNameR)) != 0;
@@ -3831,8 +4140,11 @@ static void EnforceCachedBattleHidesFast() {
                     name1Ref.Clear();
                 }
                 else {
-                    SetWidgetOpacity(name1Ref.ptr, 1.0f);
-                    EnsureVisVisibleIfHidden(name1Ref.ptr, SDK::ESlateVisibility::Visible);
+                    SDK::ESlateVisibility curVis{};
+                    if (GetWidgetVis(name1Ref.ptr, &curVis) && IsVisHiddenOrCollapsed(curVis)) {
+                        SetWidgetOpacity(name1Ref.ptr, 1.0f);
+                        SetWidgetVisRaw(name1Ref.ptr, SDK::ESlateVisibility::Visible);
+                    }
                 }
             }
         }
@@ -3843,8 +4155,7 @@ static void EnforceCachedBattleHidesFast() {
             g_cachedResultBonusRP.Clear();
         }
         else {
-            SetWidgetOpacity(g_cachedResultBonusRP.ptr, 0.0f);
-            HideWidgetPreservingOrigVis(g_cachedResultBonusRP.ptr, g_resultNewSavedVis);
+            HideWidgetWithZeroOpacityIfVisible(g_cachedResultBonusRP.ptr, g_resultNewSavedVis);
         }
     }
 
@@ -3867,8 +4178,7 @@ static void EnforceCachedBattleHidesFast() {
                 continue;
             }
             if ((it->second.flagBit & hf) != 0) {
-                SetWidgetOpacity(it->second.ref.ptr, 0.0f);
-                HideWidgetPreservingOrigVis(it->second.ref.ptr, g_menuRankSavedVis);
+                HideWidgetWithZeroOpacityIfVisible(it->second.ref.ptr, g_menuRankSavedVis);
                 it->second.currentlyHidden = true;
             }
             ++it;
@@ -3880,10 +4190,27 @@ static void ApplyCachedToggleFast() {
     const uint32_t hf = g_hideFlagsFast.load(std::memory_order_relaxed);
     const int offset = g_panelOffsetFast.load(std::memory_order_relaxed);
 
+    if ((hf & HF_InitialRank) == 0 && g_lastInitialRank.IsSet()) {
+        if (IsCachedRefLive(g_lastInitialRank)) {
+            SetWidgetOpacity(g_lastInitialRank.ptr, 1.0f);
+        }
+        g_lastInitialRank.Clear();
+        g_initialRankOkId = 0;
+        g_initialRankFired = false;
+        g_initialRankRetried = false;
+    }
+
     for (int s = 0; s < 2; ++s) {
+        const uint32_t winsBit = (s == 0) ? HF_WinsL : HF_WinsR;
+        const uint32_t rnkBit = (s == 0) ? HF_RanksL : HF_RanksR;
+        const uint32_t chanceBit = (s == 0) ? HF_RankChanceL : HF_RankChanceR;
+        const uint32_t powerBit = (s == 0) ? HF_PowerL : HF_PowerR;
+        const uint32_t panelBit = (s == 0) ? HF_PanelL : HF_PanelR;
+
         CachedObjRef& winRef = g_cachedBattleHides.wins[s];
         if (winRef.IsSet() && IsCachedRefLive(winRef)) {
-            if ((hf & (s == 0 ? HF_WinsL : HF_WinsR)) != 0) {
+            if ((hf & winsBit) != 0) {
+                g_everHidFlags |= winsBit;
                 SetWidgetOpacity(winRef.ptr, 0.0f);
                 HideWidgetPreservingOrigVis(winRef.ptr, g_battleSavedVis);
             }
@@ -3893,12 +4220,13 @@ static void ApplyCachedToggleFast() {
             }
         }
 
-        const bool hideRanks = (hf & (s == 0 ? HF_RanksL : HF_RanksR)) != 0;
-        const bool hideChance = (hf & (s == 0 ? HF_RankChanceL : HF_RankChanceR)) != 0;
+        const bool hideRanks = (hf & rnkBit) != 0;
+        const bool hideChance = (hf & chanceBit) != 0;
         if (!hideRanks) {
             for (const auto& ref : g_cachedBattleHides.rnkNotice[s]) {
                 if (!IsCachedRefLive(ref)) continue;
                 if (hideChance) {
+                    g_everHidFlags |= chanceBit;
                     SetWidgetOpacity(ref.ptr, 0.0f);
                     HideWidgetPreservingOrigVis(ref.ptr, g_battleSavedVis);
                 }
@@ -3909,7 +4237,10 @@ static void ApplyCachedToggleFast() {
             }
             for (const auto& ref : g_cachedBattleHides.rnkBadge[s]) {
                 if (!IsCachedRefLive(ref)) continue;
-                if (hideChance) ApplyRankBadgeAuraHide(ref.ptr);
+                if (hideChance) {
+                    g_everHidFlags |= chanceBit;
+                    ApplyRankBadgeAuraHide(ref.ptr);
+                }
                 else RestoreRankBadgeAura(ref.ptr);
             }
         }
@@ -3917,6 +4248,7 @@ static void ApplyCachedToggleFast() {
         CachedObjRef& rnkRef = g_cachedBattleHides.rnk[s];
         if (rnkRef.IsSet() && IsCachedRefLive(rnkRef)) {
             if (hideRanks) {
+                g_everHidFlags |= rnkBit;
                 SetWidgetOpacity(rnkRef.ptr, 0.0f);
                 HideWidgetPreservingOrigVis(rnkRef.ptr, g_battleSavedVis);
             }
@@ -3928,7 +4260,8 @@ static void ApplyCachedToggleFast() {
 
         CachedObjRef& powerRef = g_cachedBattleHides.power[s];
         if (powerRef.IsSet() && IsCachedRefLive(powerRef)) {
-            if ((hf & (s == 0 ? HF_PowerL : HF_PowerR)) != 0) {
+            if ((hf & powerBit) != 0) {
+                g_everHidFlags |= powerBit;
                 SetWidgetOpacity(powerRef.ptr, 0.0f);
                 HideWidgetPreservingOrigVis(powerRef.ptr, g_battleSavedVis);
             }
@@ -3940,18 +4273,23 @@ static void ApplyCachedToggleFast() {
 
         CachedObjRef& shogoRef = g_cachedBattleHides.shogo[s];
         if (shogoRef.IsSet() && IsCachedRefLive(shogoRef)) {
-            const bool hidePanel = (hf & (s == 0 ? HF_PanelL : HF_PanelR)) != 0;
+            const bool hidePanel = (hf & panelBit) != 0;
             if (hidePanel) {
+                g_everHidFlags |= panelBit;
                 SetWidgetOpacity(shogoRef.ptr, 0.0f);
                 HideWidgetPreservingOrigVis(shogoRef.ptr, g_battleSavedVis);
             }
             else {
                 SetWidgetOpacity(shogoRef.ptr, 1.0f);
                 RestoreWidgetOrigVis(shogoRef.ptr, g_battleSavedVis);
-                const double xPos = hideRanks
-                    ? (kDefaultPanelPosX - static_cast<double>(offset))
-                    : kDefaultPanelPosX;
-                SetCanvasSlotPosition(shogoRef.ptr, (s == 0) ? xPos : -xPos, kDefaultPanelPosY);
+                if (hideRanks) {
+                    g_everHidFlags |= rnkBit;
+                    const double xPos = kDefaultPanelPosX - static_cast<double>(offset);
+                    SetCanvasSlotPosition(shogoRef.ptr, (s == 0) ? xPos : -xPos, kDefaultPanelPosY);
+                }
+                else if ((g_everHidFlags & rnkBit) != 0) {
+                    SetCanvasSlotPosition(shogoRef.ptr, (s == 0) ? kDefaultPanelPosX : -kDefaultPanelPosX, kDefaultPanelPosY);
+                }
             }
         }
     }
@@ -3963,6 +4301,7 @@ static void ApplyCachedToggleFast() {
             continue;
         }
         if ((it->second.flagBit & hf) != 0) {
+            g_everHidFlags |= it->second.flagBit;
             SetWidgetOpacity(it->second.ref.ptr, 0.0f);
             HideWidgetPreservingOrigVis(it->second.ref.ptr, g_menuRankSavedVis);
             it->second.currentlyHidden = true;
@@ -3984,18 +4323,18 @@ static CachedObjRef g_cachedFnSetOnlineId{};
 static CachedObjRef g_cachedFnSetPlatformIcon{};
 static std::unordered_map<std::string, CachedObjRef> g_cachedHudCharTex;
 
-static void ScheduleDelayedTask(DelayedTaskKind kind, SDK::UObject* target, ULONGLONG delayMs, int targetPlayer = 3) {
+static void ScheduleDelayedTask(DelayedTaskKind kind, SDK::UObject* target, ULONGLONG delayMs, int retryStage = 0) {
     const CachedObjRef ref = MakeCachedObjRef(target);
     if (!ref.IsSet()) return;
     const ULONGLONG due = GetTickCount64() + delayMs;
     for (auto& t : g_delayedTasks) {
         if (t.kind == kind && t.target.ptr == ref.ptr && t.target.index == ref.index) {
             t.dueTick = due;
-            t.targetPlayerSnapshot = targetPlayer;
+            t.retryStage = retryStage;
             return;
         }
     }
-    g_delayedTasks.push_back({ kind, ref, due, targetPlayer });
+    g_delayedTasks.push_back({ kind, ref, due, retryStage });
 }
 
 // Preserves the customized panel frame and Area/Region while applying checked
@@ -4029,20 +4368,20 @@ static void ApplyMakuaiOnGameThread(const CachedObjRef& makuaiRef, bool allowRes
         enabled && cfg.hideTekkenPower && (cfg.targetPower == 2 || cfg.targetPower == 3)
     };
     const bool restoreRanksSide[2] = {
-        allowRestore && !hideRanksSide[0] && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && (g_appliedCfg.targetRanks == 1 || g_appliedCfg.targetRanks == 3)),
-        allowRestore && !hideRanksSide[1] && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && (g_appliedCfg.targetRanks == 2 || g_appliedCfg.targetRanks == 3))
+        allowRestore && !hideRanksSide[0] && (((g_everHidFlags & HF_RanksL) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && (g_appliedCfg.targetRanks == 1 || g_appliedCfg.targetRanks == 3))),
+        allowRestore && !hideRanksSide[1] && (((g_everHidFlags & HF_RanksR) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && (g_appliedCfg.targetRanks == 2 || g_appliedCfg.targetRanks == 3)))
     };
     const bool restorePowerSide[2] = {
-        allowRestore && !hidePowerSide[0] && (g_appliedEnabled && g_appliedCfg.hideTekkenPower && (g_appliedCfg.targetPower == 1 || g_appliedCfg.targetPower == 3)),
-        allowRestore && !hidePowerSide[1] && (g_appliedEnabled && g_appliedCfg.hideTekkenPower && (g_appliedCfg.targetPower == 2 || g_appliedCfg.targetPower == 3))
+        allowRestore && !hidePowerSide[0] && (((g_everHidFlags & HF_PowerL) != 0) || (g_appliedEnabled && g_appliedCfg.hideTekkenPower && (g_appliedCfg.targetPower == 1 || g_appliedCfg.targetPower == 3))),
+        allowRestore && !hidePowerSide[1] && (((g_everHidFlags & HF_PowerR) != 0) || (g_appliedEnabled && g_appliedCfg.hideTekkenPower && (g_appliedCfg.targetPower == 2 || g_appliedCfg.targetPower == 3)))
     };
     const bool hideTopStatsSide[2] = {
         enabled && cfg.hideTopStats && (cfg.targetTopStats == 1 || cfg.targetTopStats == 3),
         enabled && cfg.hideTopStats && (cfg.targetTopStats == 2 || cfg.targetTopStats == 3)
     };
     const bool restoreTopStatsSide[2] = {
-        allowRestore && !hideTopStatsSide[0] && (g_appliedEnabled && g_appliedCfg.hideTopStats && (g_appliedCfg.targetTopStats == 1 || g_appliedCfg.targetTopStats == 3)),
-        allowRestore && !hideTopStatsSide[1] && (g_appliedEnabled && g_appliedCfg.hideTopStats && (g_appliedCfg.targetTopStats == 2 || g_appliedCfg.targetTopStats == 3))
+        allowRestore && !hideTopStatsSide[0] && (((g_everHidFlags & HF_TopStatsL) != 0) || (g_appliedEnabled && g_appliedCfg.hideTopStats && (g_appliedCfg.targetTopStats == 1 || g_appliedCfg.targetTopStats == 3))),
+        allowRestore && !hideTopStatsSide[1] && (((g_everHidFlags & HF_TopStatsR) != 0) || (g_appliedEnabled && g_appliedCfg.hideTopStats && (g_appliedCfg.targetTopStats == 2 || g_appliedCfg.targetTopStats == 3)))
     };
     const bool needTopStats = hideTopStatsSide[0] || hideTopStatsSide[1] || restoreTopStatsSide[0] || restoreTopStatsSide[1];
     const bool needNames = hideNamesSide[0] || hideNamesSide[1] || restoreNames;
@@ -4109,6 +4448,7 @@ static void ApplyMakuaiOnGameThread(const CachedObjRef& makuaiRef, bool allowRes
         if (!info) continue;
 
         if (hideRanksSide[side] || restoreRanksSide[side]) {
+            if (hideRanksSide[side]) g_everHidFlags |= (side == 0 ? HF_RanksL : HF_RanksR);
             for (SDK::UObject* child : rnkChildren) {
                 if (!HasAncestorObjectFast(child, info)) continue;
                 if (hideRanksSide[side]) HideWidgetPreservingOrigVis(child, savedVis);
@@ -4116,6 +4456,7 @@ static void ApplyMakuaiOnGameThread(const CachedObjRef& makuaiRef, bool allowRes
             }
         }
         if (hidePowerSide[side] || restorePowerSide[side]) {
+            if (hidePowerSide[side]) g_everHidFlags |= (side == 0 ? HF_PowerL : HF_PowerR);
             for (SDK::UObject* child : powerChildren) {
                 if (!HasAncestorObjectFast(child, info)) continue;
                 if (hidePowerSide[side]) HideWidgetPreservingOrigVis(child, savedVis);
@@ -4123,6 +4464,7 @@ static void ApplyMakuaiOnGameThread(const CachedObjRef& makuaiRef, bool allowRes
             }
         }
         if (hideTopStatsSide[side] || restoreTopStatsSide[side]) {
+            if (hideTopStatsSide[side]) g_everHidFlags |= (side == 0 ? HF_TopStatsL : HF_TopStatsR);
             for (SDK::UObject* child : topStatsChildren) {
                 if (!HasAncestorObjectFast(child, info)) continue;
                 if (hideTopStatsSide[side]) {
@@ -4142,6 +4484,7 @@ static void ApplyMakuaiOnGameThread(const CachedObjRef& makuaiRef, bool allowRes
             const size_t sIdx = static_cast<size_t>(side);
 
             if (hideNamesSide[side] && charNames[side]) {
+                g_everHidFlags |= (side == 0 ? HF_HideNameL : HF_HideNameR);
                 if ((activeMask & sideBit) == 0) {
                     if (g_capturedMakuaiName[makuaiKey][sIdx].empty()) {
                         for (SDK::UObject* child : playerIdChildren) {
@@ -4195,6 +4538,7 @@ static void ApplyMakuaiOnGameThread(const CachedObjRef& makuaiRef, bool allowRes
 
 struct ResultNewPlayerState {
     int32_t ownerSide = 0; // 0 = Left (P1), 1 = Right (P2)
+    bool ownerSideKnown = false;
     std::array<std::string, 2> origName{};   // [0] = Owner (true), [1] = Opponent (false)
     std::array<std::string, 2> charCode{};   // [0] = Owner (true), [1] = Opponent (false)
     std::array<CachedObjRef, 2> iconTex{};   // [0] = Owner (true), [1] = Opponent (false)
@@ -4233,10 +4577,8 @@ static void InvokeResultNewSetPlayerName(SDK::UObject* result, SDK::UFunction* f
     if (!IsLikelyValidPtr(result) || !IsLikelyValidPtr(fn) || !oProcessEvent) return;
     std::wstring wide;
     if (!utf8Name.empty()) {
-        const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8Name.c_str(), static_cast<int>(utf8Name.size()), nullptr, 0);
-        if (needed <= 0) return;
-        wide.resize(static_cast<size_t>(needed));
-        MultiByteToWideChar(CP_UTF8, 0, utf8Name.c_str(), static_cast<int>(utf8Name.size()), wide.data(), needed);
+        wide = Utf8ToWide(utf8Name);
+        if (wide.empty()) return;
     }
 
     struct ResultNewSetPlayerNameParams {
@@ -4255,7 +4597,7 @@ static void InvokeResultNewSetIsGhost(SDK::UObject* result, SDK::UFunction* fn, 
     struct ResultNewSetIsGhostParams {
         bool is_owner;
         bool is_ghost;
-        uint8_t ExtraPad[0x10]{};
+        uint8_t ExtraPad[0x20]{};
     } params{};
     params.is_owner = isOwner;
     params.is_ghost = isGhost;
@@ -4277,7 +4619,7 @@ static void ApplyResultNewOnGameThread(const CachedObjRef& resultRef, bool allow
 
     const bool hideRankPoints = enabled && cfg.hideRankPoints;
     const bool restoreRankPoints = allowRestore && !hideRankPoints &&
-        (g_appliedEnabled && g_appliedCfg.hideRankPoints);
+        (((g_everHidFlags & HF_RankPoints) != 0) || (g_appliedEnabled && g_appliedCfg.hideRankPoints));
 
     if (hideRankPoints || restoreRankPoints) {
         SDK::UObject* bonusMenuRP = nullptr;
@@ -4296,6 +4638,7 @@ static void ApplyResultNewOnGameThread(const CachedObjRef& resultRef, bool allow
 
         if (bonusMenuRP) {
             if (hideRankPoints) {
+                g_everHidFlags |= HF_RankPoints;
                 g_cachedResultBonusRP = MakeCachedObjRef(bonusMenuRP);
                 SetWidgetOpacity(bonusMenuRP, 0.0f);
                 HideWidgetPreservingOrigVis(bonusMenuRP, g_resultNewSavedVis);
@@ -4347,24 +4690,26 @@ static void ApplyResultNewOnGameThread(const CachedObjRef& resultRef, bool allow
         const uint8_t slotBit = static_cast<uint8_t>(1u << slot);
 
         if (hideNamesSide[side]) {
-            if (st.origName[sIdx].empty()) continue;
+            g_everHidFlags |= (side == 0 ? HF_HideNameL : HF_HideNameR);
+            if (!st.origName[sIdx].empty()) {
+                if (IsCachedRefLive(st.iconTex[sIdx])) {
+                    const std::string freshCode = ExtractCharCodeFromTextureObj(st.iconTex[sIdx].ptr);
+                    if (!freshCode.empty()) st.charCode[sIdx] = freshCode;
+                }
+                const std::string& code = !st.charCode[sIdx].empty()
+                    ? st.charCode[sIdx]
+                    : g_lastMatchCharCodes[static_cast<size_t>(side)];
+                const std::string replacement = LookupCharacterName(code);
 
-            if (IsCachedRefLive(st.iconTex[sIdx])) {
-                const std::string freshCode = ExtractCharCodeFromTextureObj(st.iconTex[sIdx].ptr);
-                if (!freshCode.empty()) st.charCode[sIdx] = freshCode;
-            }
-            const std::string& code = !st.charCode[sIdx].empty()
-                ? st.charCode[sIdx]
-                : g_lastMatchCharCodes[static_cast<size_t>(side)];
-            const std::string replacement = LookupCharacterName(code);
-
-            if (setNameFn) {
-                InvokeResultNewSetPlayerName(result, setNameFn, owner, replacement);
+                if (setNameFn) {
+                    InvokeResultNewSetPlayerName(result, setNameFn, owner, replacement);
+                }
+                st.hiddenSlotMask |= slotBit;
             }
             if (setGhostFn && st.hasGhost[sIdx] && st.origGhost[sIdx]) {
                 InvokeResultNewSetIsGhost(result, setGhostFn, owner, false);
+                st.hiddenSlotMask |= slotBit;
             }
-            st.hiddenSlotMask |= slotBit;
         }
         else if ((st.hiddenSlotMask & slotBit) != 0) {
             if (setNameFn && !st.origName[sIdx].empty()) {
@@ -4399,7 +4744,6 @@ struct ScreenClassSlot {
 };
 
 static ScreenClassSlot g_screenClassCache[1024]{};
-static int32_t g_lastGObjectsTotal = 0;
 
 static inline uint8_t ClassifyScreenClass(SDK::UObject* obj) {
     SDK::UClass* cls = obj->Class;
@@ -4444,10 +4788,16 @@ static uint32_t FindMenuRankScreenFlagFast(const SDK::UObject* obj) {
     return HF_None;
 }
 
-static std::unordered_map<uintptr_t, std::vector<CachedObjRef>> g_sessionRowRankImages;
+struct CachedSessionRow {
+    bool scanned = false;
+    std::vector<CachedObjRef> images;
+};
+
+static std::unordered_map<uintptr_t, CachedSessionRow> g_sessionRowRankImages;
 
 static void HideAndCacheMenuRankWidget(SDK::UObject* imgObj, uint32_t screenFlag) {
     if (!IsLikelyValidPtr(imgObj)) return;
+    g_everHidFlags |= screenFlag;
     const auto key = reinterpret_cast<uintptr_t>(imgObj);
     auto& entry = g_cachedMenuRankHides[key];
     entry.ref = MakeCachedObjRef(imgObj);
@@ -4461,9 +4811,9 @@ static void HideSessionRowRankImagesFast(SDK::UObject* rowObj) {
     if (!IsLikelyValidPtr(rowObj) || !g_gobjects || !g_imageClass) return;
     const auto rowKey = reinterpret_cast<uintptr_t>(rowObj);
     auto it = g_sessionRowRankImages.find(rowKey);
-    if (it != g_sessionRowRankImages.end() && !it->second.empty()) {
+    if (it != g_sessionRowRankImages.end() && it->second.scanned && !it->second.images.empty()) {
         bool allLive = true;
-        for (const auto& ref : it->second) {
+        for (const auto& ref : it->second.images) {
             if (!IsCachedRefLive(ref)) {
                 allLive = false;
                 break;
@@ -4471,21 +4821,28 @@ static void HideSessionRowRankImagesFast(SDK::UObject* rowObj) {
             HideAndCacheMenuRankWidget(ref.ptr, HF_SessionListRank);
         }
         if (allLive) return;
-        it->second.clear();
+        it->second.images.clear();
+        it->second.scanned = false;
     }
 
-    auto& list = g_sessionRowRankImages[rowKey];
+    // One-time synchronous scan per pooled UListView row widget so newly bound/wrapped rows
+    // hide their rank UImage on the exact same frame before Slate renders (zero flash),
+    // while subsequent scrolls/wraps on that pooled row hit the O(1) cache above.
+    auto& entry = g_sessionRowRankImages[rowKey];
+    entry.images.clear();
     const int32_t total = g_gobjects->Num();
     for (int32_t i = 0; i < total; ++i) {
         SDK::UObject* obj = g_gobjects->GetByIndex(i);
         if (!IsLikelyValidPtr(obj) || !IsLikelyValidPtr(obj->Class) || obj->IsDefaultObject()) continue;
-        if (!obj->IsA(g_imageClass) || IsArchetypeOrCDOFast(obj)) continue;
+        if (obj->Class != g_imageClass && !obj->IsA(g_imageClass)) continue;
+        if (IsArchetypeOrCDOFast(obj)) continue;
         if (!HasAncestorObjectFast(obj, rowObj, 8)) continue;
         if (IsMenuRankImageWidget(obj)) {
-            list.push_back(MakeCachedObjRef(obj));
+            entry.images.push_back(MakeCachedObjRef(obj));
             HideAndCacheMenuRankWidget(obj, HF_SessionListRank);
         }
     }
+    entry.scanned = !entry.images.empty();
 }
 
 static void HideMenuRanksUnderScreenFast(SDK::UObject* screenObj, uint32_t screenFlag) {
@@ -4503,8 +4860,8 @@ static void HideMenuRanksUnderScreenFast(SDK::UObject* screenObj, uint32_t scree
 }
 
 static bool IsGoDPromotionSoundAsset(const SDK::UObject* obj) {
-    if (!IsLikelyValidPtr(obj) || !IsLikelyValidPtr(obj->Class) || obj->IsDefaultObject()) return false;
-    if (g_akAudioEventClass && !obj->IsA(g_akAudioEventClass)) return false;
+    if (!g_akAudioEventClass || !IsLiveUObjectFast(obj) || obj->IsDefaultObject()) return false;
+    if (!obj->IsA(g_akAudioEventClass)) return false;
     if (!ObjNameStartsWith(obj, "Play_SE_UI_Promotion_Hakaishin_")) return false;
 
     return ObjNameEquals(obj, "Play_SE_UI_Promotion_Hakaishin_01") ||
@@ -4530,8 +4887,8 @@ static bool IsGoDPromotionSoundName(const std::string& name) {
 }
 
 static bool IsRankGaugeSoundAsset(const SDK::UObject* obj) {
-    if (!IsLikelyValidPtr(obj) || !IsLikelyValidPtr(obj->Class) || obj->IsDefaultObject()) return false;
-    if (g_akAudioEventClass && !obj->IsA(g_akAudioEventClass)) return false;
+    if (!g_akAudioEventClass || !IsLiveUObjectFast(obj) || obj->IsDefaultObject()) return false;
+    if (!obj->IsA(g_akAudioEventClass)) return false;
     if (!ObjNameStartsWith(obj, "Play_SE_Sys_RankGauge_")) return false;
 
     return ObjNameEquals(obj, "Play_SE_Sys_RankGauge_Add_lp");
@@ -4541,40 +4898,35 @@ static bool IsRankGaugeSoundName(const std::string& name) {
     return name == "Play_SE_Sys_RankGauge_Add_lp";
 }
 
-// UAkAudioEvent::EventCookedData sits at 0x0060 (FWwiseLocalizedEventCookedData):
-//   0x0060 + 0x08 (0x0068) = EventLanguageMap.Pairs.Num() (int32)
-//   0x0060 + 0x58 (0x00B8) = EventCookedData.eventId (int32)
-struct MutedAkEventState {
-    CachedObjRef asset{};
-    int32_t origLangMapNum = 0;
-    int32_t origEventId = 0;
-};
+// Safe Wwise muting via UE5's UAkAudioType::UnloadData / LoadData (zero raw-offset TMap mutation)
+static std::unordered_map<uintptr_t, CachedObjRef> g_mutedGoDPromoEvents;
+static std::unordered_map<uintptr_t, CachedObjRef> g_mutedRankGaugeEvents;
 
-static std::unordered_map<uintptr_t, MutedAkEventState> g_mutedGoDPromoEvents;
-static std::unordered_map<uintptr_t, MutedAkEventState> g_mutedRankGaugeEvents;
-
-static void MuteAkEventAsset(SDK::UObject* akEvent, std::unordered_map<uintptr_t, MutedAkEventState>& mutedMap) {
-    if (!IsLikelyValidPtr(akEvent)) return;
-    auto* base = reinterpret_cast<uint8_t*>(akEvent);
-    auto* langMapNumPtr = reinterpret_cast<int32_t*>(base + 0x0068);
-    auto* eventIdPtr = reinterpret_cast<int32_t*>(base + 0x00B8);
-
+static void MuteAkEventAsset(SDK::UObject* akEvent, std::unordered_map<uintptr_t, CachedObjRef>& mutedMap) {
+    if (!IsLiveUObjectFast(akEvent) || !g_akUnloadDataFunc || !oProcessEvent) return;
     const auto key = reinterpret_cast<uintptr_t>(akEvent);
     const auto it = mutedMap.find(key);
-    if (it == mutedMap.end() || !IsCachedRefLive(it->second.asset)) {
-        mutedMap[key] = { MakeCachedObjRef(akEvent), *langMapNumPtr, *eventIdPtr };
+    if (it != mutedMap.end() && IsCachedRefLive(it->second)) {
+        return;
     }
-    *langMapNumPtr = 0;
-    *eventIdPtr = 0;
+
+    struct UnloadDataParams {
+        bool bAsync;
+        uint8_t ExtraPad[0x1F]{};
+    } params{};
+    params.bAsync = false;
+    CallEngineFunc(akEvent, g_akUnloadDataFunc, &params);
+    mutedMap[key] = MakeCachedObjRef(akEvent);
 }
 
-static void RestoreAllMutedAkEventAssets(std::unordered_map<uintptr_t, MutedAkEventState>& mutedMap) {
+static void RestoreAllMutedAkEventAssets(std::unordered_map<uintptr_t, CachedObjRef>& mutedMap) {
     if (mutedMap.empty()) return;
-    for (const auto& kv : mutedMap) {
-        if (!IsCachedRefLive(kv.second.asset)) continue;
-        auto* base = reinterpret_cast<uint8_t*>(kv.second.asset.ptr);
-        *reinterpret_cast<int32_t*>(base + 0x0068) = kv.second.origLangMapNum;
-        *reinterpret_cast<int32_t*>(base + 0x00B8) = kv.second.origEventId;
+    if (g_akLoadDataFunc && oProcessEvent) {
+        for (const auto& kv : mutedMap) {
+            if (!IsCachedRefLive(kv.second)) continue;
+            uint8_t emptyParams[0x20]{};
+            CallEngineFunc(kv.second.ptr, g_akLoadDataFunc, emptyParams);
+        }
     }
     mutedMap.clear();
 }
@@ -4582,6 +4934,10 @@ static void RestoreAllMutedAkEventAssets(std::unordered_map<uintptr_t, MutedAkEv
 // Combined single-pass GObjects sweep for Battle HUD + Match Screens
 static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
     if (!g_gobjects || !g_widgetClass || !oProcessEvent) return;
+
+    if (!hideOnlyPass) {
+        std::memset(g_screenClassCache, 0, sizeof(g_screenClassCache));
+    }
 
     const bool enabled = g_modEnabled.load(std::memory_order_relaxed);
     TranquilityConfig cfg{};
@@ -4594,6 +4950,8 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
     const bool hideWinsR = enabled && cfg.hideWinStreaks && (cfg.targetWins == 2 || cfg.targetWins == 3);
     const bool hidePowerL = enabled && cfg.hideTekkenPower && (cfg.targetPower == 1 || cfg.targetPower == 3);
     const bool hidePowerR = enabled && cfg.hideTekkenPower && (cfg.targetPower == 2 || cfg.targetPower == 3);
+    const bool hideTopStatsL = enabled && cfg.hideTopStats && (cfg.targetTopStats == 1 || cfg.targetTopStats == 3);
+    const bool hideTopStatsR = enabled && cfg.hideTopStats && (cfg.targetTopStats == 2 || cfg.targetTopStats == 3);
     const bool hideRanksL = enabled && cfg.hidePlayerRanks && (cfg.targetRanks == 1 || cfg.targetRanks == 3);
     const bool hideRanksR = enabled && cfg.hidePlayerRanks && (cfg.targetRanks == 2 || cfg.targetRanks == 3);
     const bool hideMainMenuRank = enabled && cfg.hidePlayerRanks && cfg.hideMainMenuRank;
@@ -4612,30 +4970,59 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
     const bool hidePromo = enabled && cfg.hideRankPromotions;
     const bool hidePrompts = enabled && cfg.hideRankPrompts;
     const bool hideRankPoints = enabled && cfg.hideRankPoints;
+    const bool hideInitialRank = enabled && cfg.hideInitialRankPopup;
 
-    const bool restoreWinsL = !hideOnlyPass && !hideWinsL && (g_appliedEnabled && g_appliedCfg.hideWinStreaks && (g_appliedCfg.targetWins == 1 || g_appliedCfg.targetWins == 3));
-    const bool restoreWinsR = !hideOnlyPass && !hideWinsR && (g_appliedEnabled && g_appliedCfg.hideWinStreaks && (g_appliedCfg.targetWins == 2 || g_appliedCfg.targetWins == 3));
-    const bool restorePowerL = !hideOnlyPass && !hidePowerL && (g_appliedEnabled && g_appliedCfg.hideTekkenPower && (g_appliedCfg.targetPower == 1 || g_appliedCfg.targetPower == 3));
-    const bool restorePowerR = !hideOnlyPass && !hidePowerR && (g_appliedEnabled && g_appliedCfg.hideTekkenPower && (g_appliedCfg.targetPower == 2 || g_appliedCfg.targetPower == 3));
-    const bool restoreTopStatsL = !hideOnlyPass && !(enabled && cfg.hideTopStats && (cfg.targetTopStats == 1 || cfg.targetTopStats == 3)) &&
-        (g_appliedEnabled && g_appliedCfg.hideTopStats && (g_appliedCfg.targetTopStats == 1 || g_appliedCfg.targetTopStats == 3));
-    const bool restoreTopStatsR = !hideOnlyPass && !(enabled && cfg.hideTopStats && (cfg.targetTopStats == 2 || cfg.targetTopStats == 3)) &&
-        (g_appliedEnabled && g_appliedCfg.hideTopStats && (g_appliedCfg.targetTopStats == 2 || g_appliedCfg.targetTopStats == 3));
-    const bool restoreRanksL = !hideOnlyPass && !hideRanksL && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && (g_appliedCfg.targetRanks == 1 || g_appliedCfg.targetRanks == 3));
-    const bool restoreRanksR = !hideOnlyPass && !hideRanksR && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && (g_appliedCfg.targetRanks == 2 || g_appliedCfg.targetRanks == 3));
-    const bool restoreMainMenuRank = !hideOnlyPass && !hideMainMenuRank && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hideMainMenuRank);
-    const bool restorePlayerMatchRank = !hideOnlyPass && !hidePlayerMatchRank && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hidePlayerMatchRank);
-    const bool restoreSessionListRank = !hideOnlyPass && !hideSessionListRank && (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hideSessionListRank);
-    const bool restoreRankChanceL = !hideOnlyPass && !hideRankChanceL && (g_appliedEnabled && g_appliedCfg.hideRankChanceHud && (g_appliedCfg.targetRankChanceHud == 1 || g_appliedCfg.targetRankChanceHud == 3));
-    const bool restoreRankChanceR = !hideOnlyPass && !hideRankChanceR && (g_appliedEnabled && g_appliedCfg.hideRankChanceHud && (g_appliedCfg.targetRankChanceHud == 2 || g_appliedCfg.targetRankChanceHud == 3));
-    const bool restorePanelL = !hideOnlyPass && !hidePanelL && (g_appliedEnabled && g_appliedCfg.hidePlayerPanels && (g_appliedCfg.targetPanel == 1 || g_appliedCfg.targetPanel == 3));
-    const bool restorePanelR = !hideOnlyPass && !hidePanelR && (g_appliedEnabled && g_appliedCfg.hidePlayerPanels && (g_appliedCfg.targetPanel == 2 || g_appliedCfg.targetPanel == 3));
+    if (!hideOnlyPass && !hideInitialRank && g_lastInitialRank.IsSet()) {
+        if (IsCachedRefLive(g_lastInitialRank)) {
+            SetWidgetOpacity(g_lastInitialRank.ptr, 1.0f);
+        }
+        g_lastInitialRank.Clear();
+        g_initialRankOkId = 0;
+        g_initialRankFired = false;
+        g_initialRankRetried = false;
+    }
+
+    const uint32_t curActiveFlags =
+        (hideWinsL ? HF_WinsL : 0u) | (hideWinsR ? HF_WinsR : 0u) |
+        (hidePowerL ? HF_PowerL : 0u) | (hidePowerR ? HF_PowerR : 0u) |
+        (hideTopStatsL ? HF_TopStatsL : 0u) | (hideTopStatsR ? HF_TopStatsR : 0u) |
+        (hideRanksL ? HF_RanksL : 0u) | (hideRanksR ? HF_RanksR : 0u) |
+        (hideMainMenuRank ? HF_MainMenuRank : 0u) |
+        (hidePlayerMatchRank ? HF_PlayerMatchRank : 0u) |
+        (hideSessionListRank ? HF_SessionListRank : 0u) |
+        (hideRankChanceL ? HF_RankChanceL : 0u) | (hideRankChanceR ? HF_RankChanceR : 0u) |
+        (hidePanelL ? HF_PanelL : 0u) | (hidePanelR ? HF_PanelR : 0u) |
+        (wantHideNameSide[0] ? HF_HideNameL : 0u) | (wantHideNameSide[1] ? HF_HideNameR : 0u) |
+        (hideProg ? HF_ProgressBar : 0u) | (hidePromo ? HF_RankPromotions : 0u) |
+        (hidePrompts ? HF_RankPrompts : 0u) | (hideRankPoints ? HF_RankPoints : 0u) |
+        (hideInitialRank ? HF_InitialRank : 0u);
+
+    const uint32_t everHid = g_everHidFlags;
+    g_everHidFlags |= curActiveFlags;
+
+    const bool restoreWinsL = !hideOnlyPass && !hideWinsL && (((everHid & HF_WinsL) != 0) || (g_appliedEnabled && g_appliedCfg.hideWinStreaks && (g_appliedCfg.targetWins == 1 || g_appliedCfg.targetWins == 3)));
+    const bool restoreWinsR = !hideOnlyPass && !hideWinsR && (((everHid & HF_WinsR) != 0) || (g_appliedEnabled && g_appliedCfg.hideWinStreaks && (g_appliedCfg.targetWins == 2 || g_appliedCfg.targetWins == 3)));
+    const bool restorePowerL = !hideOnlyPass && !hidePowerL && (((everHid & HF_PowerL) != 0) || (g_appliedEnabled && g_appliedCfg.hideTekkenPower && (g_appliedCfg.targetPower == 1 || g_appliedCfg.targetPower == 3)));
+    const bool restorePowerR = !hideOnlyPass && !hidePowerR && (((everHid & HF_PowerR) != 0) || (g_appliedEnabled && g_appliedCfg.hideTekkenPower && (g_appliedCfg.targetPower == 2 || g_appliedCfg.targetPower == 3)));
+    const bool restoreTopStatsL = !hideOnlyPass && !hideTopStatsL &&
+        (((everHid & HF_TopStatsL) != 0) || (g_appliedEnabled && g_appliedCfg.hideTopStats && (g_appliedCfg.targetTopStats == 1 || g_appliedCfg.targetTopStats == 3)));
+    const bool restoreTopStatsR = !hideOnlyPass && !hideTopStatsR &&
+        (((everHid & HF_TopStatsR) != 0) || (g_appliedEnabled && g_appliedCfg.hideTopStats && (g_appliedCfg.targetTopStats == 2 || g_appliedCfg.targetTopStats == 3)));
+    const bool restoreRanksL = !hideOnlyPass && !hideRanksL && (((everHid & HF_RanksL) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && (g_appliedCfg.targetRanks == 1 || g_appliedCfg.targetRanks == 3)));
+    const bool restoreRanksR = !hideOnlyPass && !hideRanksR && (((everHid & HF_RanksR) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && (g_appliedCfg.targetRanks == 2 || g_appliedCfg.targetRanks == 3)));
+    const bool restoreMainMenuRank = !hideOnlyPass && !hideMainMenuRank && (((everHid & HF_MainMenuRank) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hideMainMenuRank));
+    const bool restorePlayerMatchRank = !hideOnlyPass && !hidePlayerMatchRank && (((everHid & HF_PlayerMatchRank) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hidePlayerMatchRank));
+    const bool restoreSessionListRank = !hideOnlyPass && !hideSessionListRank && (((everHid & HF_SessionListRank) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hideSessionListRank));
+    const bool restoreRankChanceL = !hideOnlyPass && !hideRankChanceL && (((everHid & HF_RankChanceL) != 0) || (g_appliedEnabled && g_appliedCfg.hideRankChanceHud && (g_appliedCfg.targetRankChanceHud == 1 || g_appliedCfg.targetRankChanceHud == 3)));
+    const bool restoreRankChanceR = !hideOnlyPass && !hideRankChanceR && (((everHid & HF_RankChanceR) != 0) || (g_appliedEnabled && g_appliedCfg.hideRankChanceHud && (g_appliedCfg.targetRankChanceHud == 2 || g_appliedCfg.targetRankChanceHud == 3)));
+    const bool restorePanelL = !hideOnlyPass && !hidePanelL && (((everHid & HF_PanelL) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerPanels && (g_appliedCfg.targetPanel == 1 || g_appliedCfg.targetPanel == 3)));
+    const bool restorePanelR = !hideOnlyPass && !hidePanelR && (((everHid & HF_PanelR) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerPanels && (g_appliedCfg.targetPanel == 2 || g_appliedCfg.targetPanel == 3)));
     const bool restoreOffsetL = restoreRanksL;
     const bool restoreOffsetR = restoreRanksR;
-    const bool restoreProg = !hideOnlyPass && !hideProg && (g_appliedEnabled && g_appliedCfg.hideProgressBar);
-    const bool restorePromo = !hideOnlyPass && !hidePromo && (g_appliedEnabled && g_appliedCfg.hideRankPromotions);
-    const bool restorePrompts = !hideOnlyPass && !hidePrompts && (g_appliedEnabled && g_appliedCfg.hideRankPrompts);
-    const bool restoreRankPoints = !hideOnlyPass && !hideRankPoints && (g_appliedEnabled && g_appliedCfg.hideRankPoints);
+    const bool restoreProg = !hideOnlyPass && !hideProg && (((everHid & HF_ProgressBar) != 0) || (g_appliedEnabled && g_appliedCfg.hideProgressBar));
+    const bool restorePromo = !hideOnlyPass && !hidePromo && (((everHid & HF_RankPromotions) != 0) || (g_appliedEnabled && g_appliedCfg.hideRankPromotions));
+    const bool restorePrompts = !hideOnlyPass && !hidePrompts && (((everHid & HF_RankPrompts) != 0) || (g_appliedEnabled && g_appliedCfg.hideRankPrompts));
+    const bool restoreRankPoints = !hideOnlyPass && !hideRankPoints && (((everHid & HF_RankPoints) != 0) || (g_appliedEnabled && g_appliedCfg.hideRankPoints));
 
     const bool needHideNameScan =
         wantHideNameSide[0] || wantHideNameSide[1] || (!hideOnlyPass && !g_hideNameSideActive.empty());
@@ -4666,6 +5053,7 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
         if (!hideOnlyPass) {
             g_appliedEnabled = enabled;
             g_appliedCfg = cfg;
+            g_everHidFlags = curActiveFlags;
         }
         return;
     }
@@ -4690,12 +5078,6 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
     std::unordered_set<uintptr_t> liveResultNew;
 
     const int32_t total = g_gobjects->Num();
-    if (total < g_lastGObjectsTotal) {
-        std::memset(g_screenClassCache, 0, sizeof(g_screenClassCache));
-        g_cachedFnSetRawText.clear();
-        g_cachedFnSetTextId.clear();
-    }
-    g_lastGObjectsTotal = total;
 
     for (int32_t i = 0; i < total; ++i) {
         SDK::UObject* obj = g_gobjects->GetByIndex(i);
@@ -5117,7 +5499,6 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
 
                     if ((activeMask & sideBit) == 0) {
                         auto& saved = g_hideNameSavedVis[hudKey][sIdx];
-                        CaptureVisSlot(widgets.name1[side], saved.name1);
                         CaptureVisSlot(widgets.name2[side], saved.name2);
                         CaptureVisSlot(widgets.namePlate2[side], saved.namePlate2);
                         CaptureVisSlot(widgets.onlineIdText[side], saved.onlineIdText);
@@ -5419,15 +5800,25 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
     if (!hideOnlyPass) {
         g_appliedEnabled = enabled;
         g_appliedCfg = cfg;
+        g_everHidFlags = curActiveFlags;
     }
 }
 
 static void DismissInitialRankOnGameThread(const CachedObjRef& rankRef, int retryCount) {
     if (!oProcessEvent || !IsCachedRefLive(rankRef) || IsArchetypeOrCDOFast(rankRef.ptr)) return;
-    if ((g_hideFlagsFast.load(std::memory_order_relaxed) & HF_InitialRank) == 0) return;
-    if (g_lastInitialRank.ptr != rankRef.ptr || g_initialRankFired) return;
+    if (g_lastInitialRank.ptr != rankRef.ptr) return;
 
     SDK::UObject* obj = rankRef.ptr;
+    if ((g_hideFlagsFast.load(std::memory_order_relaxed) & HF_InitialRank) == 0) {
+        SetWidgetOpacity(obj, 1.0f);
+        g_lastInitialRank.Clear();
+        g_initialRankOkId = 0;
+        g_initialRankFired = false;
+        g_initialRankRetried = false;
+        return;
+    }
+    if (g_initialRankFired) return;
+
     SetWidgetOpacity(obj, 0.0f);
 
     if (!g_dialogIsPlayAnimInFunc) {
@@ -5437,7 +5828,7 @@ static void DismissInitialRankOnGameThread(const CachedObjRef& rankRef, int retr
     if (g_dialogIsPlayAnimInFunc) {
         struct IsPlayAnimInParams {
             bool ReturnValue;
-            uint8_t Pad[7]{};
+            uint8_t ExtraPad[0x1F]{};
         } animParams{};
         oProcessEvent(obj, g_dialogIsPlayAnimInFunc, &animParams);
         playingAnimIn = animParams.ReturnValue;
@@ -5463,7 +5854,7 @@ static void DismissInitialRankOnGameThread(const CachedObjRef& rankRef, int retr
     g_initialRankFired = true;
     struct InvokeDecideParams {
         int32_t ID;
-        uint8_t Pad[4]{};
+        uint8_t ExtraPad[0x1C]{};
     } decideParams{};
     decideParams.ID = g_initialRankOkId;
     oProcessEvent(obj, g_dialogInvokeDecideFunc, &decideParams);
@@ -5481,7 +5872,7 @@ static void VerifyInitialRankDismissOnGameThread(const CachedObjRef& rankRef, in
         g_initialRankRetried = true;
         struct InvokeDecideParams {
             int32_t ID;
-            uint8_t Pad[4]{};
+            uint8_t ExtraPad[0x1C]{};
         } decideParams{};
         decideParams.ID = g_initialRankOkId;
         oProcessEvent(obj, g_dialogInvokeDecideFunc, &decideParams);
@@ -5522,10 +5913,10 @@ static void ProcessDelayedTasksOnGameThread() {
             ApplyResultNewOnGameThread(task.target, false);
             break;
         case DelayedTaskKind::DismissInitialRank:
-            DismissInitialRankOnGameThread(task.target, task.targetPlayerSnapshot);
+            DismissInitialRankOnGameThread(task.target, task.retryStage);
             break;
         case DelayedTaskKind::VerifyInitialRankDismiss:
-            VerifyInitialRankDismissOnGameThread(task.target, task.targetPlayerSnapshot);
+            VerifyInitialRankDismissOnGameThread(task.target, task.retryStage);
             break;
         case DelayedTaskKind::ApplyMenuRanks:
             g_urgentHideSweep.store(true, std::memory_order_release);
@@ -5535,6 +5926,7 @@ static void ProcessDelayedTasksOnGameThread() {
 }
 
 static thread_local bool t_inTranqHook = false;
+static void TriggerProcessEventRecoveryAsync();
 
 static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn, void* params, ProcessEventFn origPE) {
     if (!g_nameIdsInitialized) {
@@ -5559,23 +5951,32 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
 
         if (fn == g_polarisKeyOnFromActorFunc || fn == g_polarisKeyOnFromAkCompFunc ||
             fn == g_akPostEventFunc || fn == g_akPostEventAtLocFunc || fn == g_akObjPostAkEventFunc) {
-            auto** eventPtr = reinterpret_cast<SDK::UObject**>(params);
-            if (shouldMuteEventObj(*eventPtr)) {
-                SDK::UObject* origEvent = *eventPtr;
-                *eventPtr = nullptr;
-                origPE(obj, fn, params);
-                *eventPtr = origEvent;
-                return true;
+            void* rawEvPtr = nullptr;
+            if (SafeReadPtrSEH(params, &rawEvPtr)) {
+                auto* evObj = reinterpret_cast<SDK::UObject*>(rawEvPtr);
+                if (shouldMuteEventObj(evObj)) {
+                    auto** eventPtr = reinterpret_cast<SDK::UObject**>(params);
+                    SDK::UObject* origEvent = *eventPtr;
+                    *eventPtr = nullptr;
+                    origPE(obj, fn, params);
+                    *eventPtr = origEvent;
+                    return true;
+                }
             }
         }
         else if (fn == g_akObjPostAkEventAsyncFunc || fn == g_akPostEventAsyncFunc || fn == g_akPostEventAtLocAsyncFunc) {
-            auto** eventPtr = reinterpret_cast<SDK::UObject**>(reinterpret_cast<uint8_t*>(params) + 0x08);
-            if (shouldMuteEventObj(*eventPtr)) {
-                SDK::UObject* origEvent = *eventPtr;
-                *eventPtr = nullptr;
-                origPE(obj, fn, params);
-                *eventPtr = origEvent;
-                return true;
+            void* rawEvPtr = nullptr;
+            uint8_t* evAddr = reinterpret_cast<uint8_t*>(params) + 0x08;
+            if (SafeReadPtrSEH(evAddr, &rawEvPtr)) {
+                auto* evObj = reinterpret_cast<SDK::UObject*>(rawEvPtr);
+                if (shouldMuteEventObj(evObj)) {
+                    auto** eventPtr = reinterpret_cast<SDK::UObject**>(evAddr);
+                    SDK::UObject* origEvent = *eventPtr;
+                    *eventPtr = nullptr;
+                    origPE(obj, fn, params);
+                    *eventPtr = origEvent;
+                    return true;
+                }
             }
         }
         else if (fn == g_akPostEventByNameFunc || fn == g_akPostEventAtLocByNameFunc) {
@@ -5627,6 +6028,7 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
 
                         const std::string txt = FStringToUtf8(p->Text);
                         if (MatchesFirstRankDialogText(txt)) {
+                            g_everHidFlags |= HF_InitialRank;
                             g_lastInitialRank = MakeCachedObjRef(obj);
                             g_initialRankOkId = 0;
                             g_initialRankFired = false;
@@ -5638,7 +6040,10 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                 }
                 else if (g_lastInitialRank.ptr == obj && IsCachedRefLive(g_lastInitialRank)) {
                     if (isUpdateBtn && params && IsLikelyValidPtr(params)) {
-                        g_initialRankOkId = *reinterpret_cast<const int32_t*>(params);
+                        int32_t btnId = 0;
+                        if (SafeReadInt32SEH(params, &btnId)) {
+                            g_initialRankOkId = btnId;
+                        }
                         SetWidgetOpacity(obj, 0.0f);
                     }
                     else if (isPlayAnimIn) {
@@ -5657,11 +6062,14 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
         ClassifyScreenClass(obj) == SC_ResultNew && !IsArchetypeOrCDOFast(obj)) {
         const auto resKey = reinterpret_cast<uintptr_t>(obj);
         if (IsResultNewSetMenuSideFunc(fn)) {
-            const int32_t side = *reinterpret_cast<const int32_t*>(params);
-            auto& st = g_resultNewPlayerState[resKey];
-            st.ownerSide = (side == 1) ? 1 : 0;
-            if ((hfFast & (HF_HideNameL | HF_HideNameR)) != 0 || st.hiddenSlotMask != 0) {
-                ScheduleDelayedTask(DelayedTaskKind::ApplyResultNew, obj, 30);
+            int32_t side = 0;
+            if (SafeReadInt32SEH(params, &side)) {
+                auto& st = g_resultNewPlayerState[resKey];
+                st.ownerSide = (side == 1) ? 1 : 0;
+                st.ownerSideKnown = true;
+                if ((hfFast & (HF_HideNameL | HF_HideNameR)) != 0 || st.hiddenSlotMask != 0) {
+                    ScheduleDelayedTask(DelayedTaskKind::ApplyResultNew, obj, 30);
+                }
             }
         }
         else if (IsResultNewSetFighterIconFunc(fn)) {
@@ -5673,7 +6081,7 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
             const auto* p = reinterpret_cast<const ResultNewSetFighterIconParams*>(params);
             const size_t slot = p->Owner ? 0u : 1u;
             auto& st = g_resultNewPlayerState[resKey];
-            if (IsLikelyValidPtr(p->icon_tex)) {
+            if (IsLiveUObjectFast(p->icon_tex)) {
                 st.iconTex[slot] = MakeCachedObjRef(p->icon_tex);
                 const std::string code = ExtractCharCodeFromTextureObj(p->icon_tex);
                 if (!code.empty()) st.charCode[slot] = code;
@@ -5703,7 +6111,10 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
 
             const int side = p->Owner ? st.ownerSide : (1 - st.ownerSide);
             const uint32_t sideFlag = (side == 0) ? HF_HideNameL : HF_HideNameR;
-            if (!origName.empty() && (hfFast & sideFlag) != 0) {
+            const bool anyNameHideActive = (hfFast & (HF_HideNameL | HF_HideNameR)) != 0;
+            const bool shouldHideNow = !origName.empty() &&
+                (((hfFast & sideFlag) != 0) || (!st.ownerSideKnown && anyNameHideActive));
+            if (shouldHideNow) {
                 if (!g_autoCharScanDone.load(std::memory_order_relaxed)) {
                     AutoPopulateCharacterCodesOnGameThread(false);
                 }
@@ -5714,8 +6125,12 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                     ? st.charCode[sIdx]
                     : g_lastMatchCharCodes[static_cast<size_t>(side)];
                 const std::string replacement = LookupCharacterName(code);
+                g_everHidFlags |= st.ownerSideKnown ? sideFlag : (HF_HideNameL | HF_HideNameR);
                 st.hiddenSlotMask |= slotBit;
                 InvokeResultNewSetPlayerName(obj, fn, p->Owner, replacement);
+                if (!st.ownerSideKnown) {
+                    ScheduleDelayedTask(DelayedTaskKind::ApplyResultNew, obj, 30);
+                }
                 return true;
             }
             else {
@@ -5732,14 +6147,21 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
 
             const int slot = p->is_owner ? 0 : 1;
             const size_t sIdx = static_cast<size_t>(slot);
+            const uint8_t slotBit = static_cast<uint8_t>(1u << slot);
             auto& st = g_resultNewPlayerState[resKey];
             st.hasGhost[sIdx] = true;
             st.origGhost[sIdx] = p->is_ghost;
 
             const int side = p->is_owner ? st.ownerSide : (1 - st.ownerSide);
             const uint32_t sideFlag = (side == 0) ? HF_HideNameL : HF_HideNameR;
-            if (p->is_ghost && (hfFast & sideFlag) != 0) {
+            const bool anyNameHideActive = (hfFast & (HF_HideNameL | HF_HideNameR)) != 0;
+            if (p->is_ghost && (((hfFast & sideFlag) != 0) || (!st.ownerSideKnown && anyNameHideActive))) {
+                g_everHidFlags |= st.ownerSideKnown ? sideFlag : (HF_HideNameL | HF_HideNameR);
+                st.hiddenSlotMask |= slotBit;
                 InvokeResultNewSetIsGhost(obj, fn, p->is_owner, false);
+                if (!st.ownerSideKnown) {
+                    ScheduleDelayedTask(DelayedTaskKind::ApplyResultNew, obj, 30);
+                }
                 return true;
             }
         }
@@ -5747,15 +6169,34 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
 
     // 0-menu-rank. Capture rank textures & trigger sweeps on Main Menu, Player Match, and Session List
     if (fn && obj && obj->Class && !obj->IsDefaultObject() && !IsArchetypeOrCDOFast(obj)) {
+        auto capturePlayerMatchArray = [](const void* arrParams) {
+            void* rawData = nullptr;
+            int32_t arrNum = 0;
+            if (!SafeReadPtrSEH(arrParams, &rawData) ||
+                !SafeReadInt32SEH(reinterpret_cast<const uint8_t*>(arrParams) + sizeof(void*), &arrNum)) {
+                return;
+            }
+            if (!IsLikelyValidPtr(rawData) || arrNum <= 0 || arrNum > 64) return;
+            const auto* dataBytes = reinterpret_cast<const uint8_t*>(rawData);
+            for (int32_t i = 0; i < arrNum; ++i) {
+                const uint8_t* elem = dataBytes + static_cast<size_t>(i) * 0xE0;
+                void* rankS = nullptr;
+                void* rankL = nullptr;
+                if (SafeReadPtrSEH(elem + 0x70, &rankS) && IsLiveUObjectFast(reinterpret_cast<SDK::UObject*>(rankS))) {
+                    RecordCapturedMenuRankTexture(reinterpret_cast<SDK::UObject*>(rankS));
+                }
+                if (SafeReadPtrSEH(elem + 0x78, &rankL) && IsLiveUObjectFast(reinterpret_cast<SDK::UObject*>(rankL))) {
+                    RecordCapturedMenuRankTexture(reinterpret_cast<SDK::UObject*>(rankL));
+                }
+            }
+            };
+
         const uint8_t scTag = ClassifyScreenClass(obj);
         if (scTag == SC_MainMenu && params && IsLikelyValidPtr(params) && IsMainMenuInitPlayerInfoFunc(fn)) {
-            struct MainMenuInitPlayerInfoParams {
-                SDK::FString player_name;    // 0x00
-                SDK::UObject* rank_texture;  // 0x10
-            };
-            const auto* p = reinterpret_cast<const MainMenuInitPlayerInfoParams*>(params);
-            if (IsLikelyValidPtr(p->rank_texture)) {
-                RecordCapturedMenuRankTexture(p->rank_texture);
+            void* rawRankTex = nullptr;
+            if (SafeReadPtrSEH(reinterpret_cast<const uint8_t*>(params) + 0x10, &rawRankTex) &&
+                IsLiveUObjectFast(reinterpret_cast<SDK::UObject*>(rawRankTex))) {
+                RecordCapturedMenuRankTexture(reinterpret_cast<SDK::UObject*>(rawRankTex));
             }
             if ((hfFast & HF_MainMenuRank) != 0) {
                 ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 80);
@@ -5764,55 +6205,44 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
         else if (scTag == SC_PlayerMatchRoom && params && IsLikelyValidPtr(params)) {
             if (IsPlayerMatchSinglePlayerFunc(fn)) {
                 const auto* raw = reinterpret_cast<const uint8_t*>(params);
-                SDK::UObject* rankS = *reinterpret_cast<SDK::UObject* const*>(raw + 0x70);
-                SDK::UObject* rankL = *reinterpret_cast<SDK::UObject* const*>(raw + 0x78);
-                if (IsLikelyValidPtr(rankS)) RecordCapturedMenuRankTexture(rankS);
-                if (IsLikelyValidPtr(rankL)) RecordCapturedMenuRankTexture(rankL);
+                void* rankS = nullptr;
+                void* rankL = nullptr;
+                if (SafeReadPtrSEH(raw + 0x70, &rankS) && IsLiveUObjectFast(reinterpret_cast<SDK::UObject*>(rankS))) {
+                    RecordCapturedMenuRankTexture(reinterpret_cast<SDK::UObject*>(rankS));
+                }
+                if (SafeReadPtrSEH(raw + 0x78, &rankL) && IsLiveUObjectFast(reinterpret_cast<SDK::UObject*>(rankL))) {
+                    RecordCapturedMenuRankTexture(reinterpret_cast<SDK::UObject*>(rankL));
+                }
                 if ((hfFast & HF_PlayerMatchRank) != 0) {
                     ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 80);
                 }
             }
             else if (IsPlayerMatchSetBattleGroupFunc(fn)) {
-                struct RawTArray { const uint8_t* Data; int32_t Num; int32_t Max; };
-                const auto* arr = reinterpret_cast<const RawTArray*>(params);
-                if (IsLikelyValidPtr(arr->Data) && arr->Num > 0 && arr->Num <= 64) {
-                    for (int32_t i = 0; i < arr->Num; ++i) {
-                        const uint8_t* elem = arr->Data + static_cast<size_t>(i) * 0xE0;
-                        SDK::UObject* rankS = *reinterpret_cast<SDK::UObject* const*>(elem + 0x70);
-                        SDK::UObject* rankL = *reinterpret_cast<SDK::UObject* const*>(elem + 0x78);
-                        if (IsLikelyValidPtr(rankS)) RecordCapturedMenuRankTexture(rankS);
-                        if (IsLikelyValidPtr(rankL)) RecordCapturedMenuRankTexture(rankL);
-                    }
-                }
+                capturePlayerMatchArray(params);
                 if ((hfFast & HF_PlayerMatchRank) != 0) {
                     ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 80);
                 }
             }
         }
         else if (scTag == SC_PlayerMatchList && params && IsLikelyValidPtr(params) && IsPlayerMatchListShowFunc(fn)) {
-            struct RawTArray { const uint8_t* Data; int32_t Num; int32_t Max; };
-            const auto* arr = reinterpret_cast<const RawTArray*>(params);
-            if (IsLikelyValidPtr(arr->Data) && arr->Num > 0 && arr->Num <= 64) {
-                for (int32_t i = 0; i < arr->Num; ++i) {
-                    const uint8_t* elem = arr->Data + static_cast<size_t>(i) * 0xE0;
-                    SDK::UObject* rankS = *reinterpret_cast<SDK::UObject* const*>(elem + 0x70);
-                    SDK::UObject* rankL = *reinterpret_cast<SDK::UObject* const*>(elem + 0x78);
-                    if (IsLikelyValidPtr(rankS)) RecordCapturedMenuRankTexture(rankS);
-                    if (IsLikelyValidPtr(rankL)) RecordCapturedMenuRankTexture(rankL);
-                }
-            }
+            capturePlayerMatchArray(params);
             if ((hfFast & HF_PlayerMatchRank) != 0) {
                 ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 80);
             }
         }
         else if (scTag == SC_SessionList && params && IsLikelyValidPtr(params) && IsSessionListSetDatasFunc(fn)) {
-            struct RawTArray { const uint8_t* Data; int32_t Num; int32_t Max; };
-            const auto* arr = reinterpret_cast<const RawTArray*>(params);
-            if (IsLikelyValidPtr(arr->Data) && arr->Num > 0 && arr->Num <= 256) {
-                for (int32_t i = 0; i < arr->Num; ++i) {
-                    const uint8_t* elem = arr->Data + static_cast<size_t>(i) * 0xF8;
-                    SDK::UObject* hostRank = *reinterpret_cast<SDK::UObject* const*>(elem + 0xB8);
-                    if (IsLikelyValidPtr(hostRank)) RecordCapturedMenuRankTexture(hostRank);
+            void* rawData = nullptr;
+            int32_t arrNum = 0;
+            if (SafeReadPtrSEH(params, &rawData) &&
+                SafeReadInt32SEH(reinterpret_cast<const uint8_t*>(params) + sizeof(void*), &arrNum) &&
+                IsLikelyValidPtr(rawData) && arrNum > 0 && arrNum <= 256) {
+                const auto* dataBytes = reinterpret_cast<const uint8_t*>(rawData);
+                for (int32_t i = 0; i < arrNum; ++i) {
+                    const uint8_t* elem = dataBytes + static_cast<size_t>(i) * 0xF8;
+                    void* hostRank = nullptr;
+                    if (SafeReadPtrSEH(elem + 0xB8, &hostRank) && IsLiveUObjectFast(reinterpret_cast<SDK::UObject*>(hostRank))) {
+                        RecordCapturedMenuRankTexture(reinterpret_cast<SDK::UObject*>(hostRank));
+                    }
                 }
             }
             if ((hfFast & HF_SessionListRank) != 0) {
@@ -5877,8 +6307,9 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                             const SDK::ESlateVisibility reqVis = *reinterpret_cast<const SDK::ESlateVisibility*>(params);
                             if (IsVisHiddenOrCollapsed(reqVis)) {
                                 SetWidgetOpacity(obj, 1.0f);
-                                SDK::ESlateVisibility vis = SDK::ESlateVisibility::Visible;
-                                origPE(obj, fn, &vis);
+                                struct SetVisParams { SDK::ESlateVisibility InVisibility; uint8_t ExtraPad[0x1F]{}; } visParams{};
+                                visParams.InVisibility = SDK::ESlateVisibility::Visible;
+                                origPE(obj, fn, &visParams);
                                 return true;
                             }
                         }
@@ -5888,46 +6319,57 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
             bool shouldBlock = false;
             bool forceOpacityZero = false;
             bool isResultWidget = false;
+            uint32_t matchedFlag = HF_None;
             switch (tag) {
             case WT_WinsL:
                 shouldBlock = (hf & HF_WinsL) != 0;
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_WinsL;
                 break;
             case WT_WinsR:
                 shouldBlock = (hf & HF_WinsR) != 0;
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_WinsR;
                 break;
             case WT_PowerL:
                 shouldBlock = (hf & HF_PowerL) != 0;
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_PowerL;
                 break;
             case WT_PowerR:
                 shouldBlock = (hf & HF_PowerR) != 0;
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_PowerR;
                 break;
             case WT_RnkL:
                 shouldBlock = (hf & HF_RanksL) != 0;
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_RanksL;
                 break;
             case WT_RnkR:
                 shouldBlock = (hf & HF_RanksR) != 0;
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_RanksR;
                 break;
             case WT_RnkNoticeL:
                 shouldBlock = (hf & HF_RankChanceL) != 0;
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_RankChanceL;
                 break;
             case WT_RnkNoticeR:
                 shouldBlock = (hf & HF_RankChanceR) != 0;
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_RankChanceR;
                 break;
             case WT_ShogoL:
                 shouldBlock = (hf & HF_PanelL) != 0 && FindPlayerHudAncestorFast(obj) != nullptr;
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_PanelL;
                 break;
             case WT_ShogoR:
                 shouldBlock = (hf & HF_PanelR) != 0 && FindPlayerHudAncestorFast(obj) != nullptr;
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_PanelR;
                 break;
             case WT_Name2L:
             case WT_NamePlate2L:
@@ -5937,6 +6379,7 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                 SDK::UObject* ownerHud = FindPlayerHudAncestorFast(obj);
                 shouldBlock = (hf & HF_HideNameL) != 0 && IsHudSideOnlineFast(ownerHud, 0);
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_HideNameL;
                 break;
             }
             case WT_Name2R:
@@ -5947,18 +6390,21 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                 SDK::UObject* ownerHud = FindPlayerHudAncestorFast(obj);
                 shouldBlock = (hf & HF_HideNameR) != 0 && IsHudSideOnlineFast(ownerHud, 1);
                 forceOpacityZero = shouldBlock;
+                matchedFlag = HF_HideNameR;
                 break;
             }
             case WT_ResultBonusMenuRP:
                 shouldBlock = (hf & HF_RankPoints) != 0;
                 forceOpacityZero = shouldBlock;
                 isResultWidget = true;
+                matchedFlag = HF_RankPoints;
                 break;
             default:
                 break;
             }
 
             if (shouldBlock && !IsArchetypeOrCDOFast(obj)) {
+                g_everHidFlags |= matchedFlag;
                 const CachedObjRef ref = MakeCachedObjRef(obj);
                 if (tag == WT_WinsL) g_cachedBattleHides.wins[0] = ref;
                 else if (tag == WT_WinsR) g_cachedBattleHides.wins[1] = ref;
@@ -5990,8 +6436,9 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                     if (forceOpacityZero) {
                         SetWidgetOpacity(obj, 0.0f);
                     }
-                    SDK::ESlateVisibility hiddenVis = SDK::ESlateVisibility::Hidden;
-                    origPE(obj, fn, &hiddenVis);
+                    struct SetVisParams { SDK::ESlateVisibility InVisibility; uint8_t ExtraPad[0x1F]{}; } hiddenParams{};
+                    hiddenParams.InVisibility = SDK::ESlateVisibility::Hidden;
+                    origPE(obj, fn, &hiddenParams);
                     return true;
                 }
                 else {
@@ -6004,25 +6451,35 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                 if (it != g_cachedMenuRankHides.end() && (it->second.flagBit & hf) != 0) {
                     const SDK::ESlateVisibility reqVis = *reinterpret_cast<const SDK::ESlateVisibility*>(params);
                     if (!IsVisHiddenOrCollapsed(reqVis)) {
+                        g_everHidFlags |= it->second.flagBit;
                         g_menuRankSavedVis[it->first] = reqVis;
                         SetWidgetOpacity(obj, 0.0f);
-                        SDK::ESlateVisibility hiddenVis = SDK::ESlateVisibility::Hidden;
-                        origPE(obj, fn, &hiddenVis);
+                        struct SetVisParams { SDK::ESlateVisibility InVisibility; uint8_t ExtraPad[0x1F]{}; } hiddenParams{};
+                        hiddenParams.InVisibility = SDK::ESlateVisibility::Hidden;
+                        origPE(obj, fn, &hiddenParams);
                         it->second.currentlyHidden = true;
                         return true;
                     }
                 }
             }
             if (!shouldBlock && (hf & HF_SessionListRank) != 0 &&
-                IsMenuRankImageWidget(obj) && !IsArchetypeOrCDOFast(obj) &&
-                FindMenuRankScreenFlagFast(obj) == HF_SessionListRank) {
+                g_imageClass && obj->IsA(g_imageClass) && !IsArchetypeOrCDOFast(obj) &&
+                FindMenuRankScreenFlagFast(obj) == HF_SessionListRank &&
+                IsMenuRankImageWidget(obj)) {
+                const auto key = reinterpret_cast<uintptr_t>(obj);
                 const SDK::ESlateVisibility reqVis = *reinterpret_cast<const SDK::ESlateVisibility*>(params);
                 if (!IsVisHiddenOrCollapsed(reqVis)) {
-                    g_menuRankSavedVis[reinterpret_cast<uintptr_t>(obj)] = reqVis;
+                    g_menuRankSavedVis[key] = reqVis;
                 }
-                HideAndCacheMenuRankWidget(obj, HF_SessionListRank);
-                SDK::ESlateVisibility hiddenVis = SDK::ESlateVisibility::Hidden;
-                origPE(obj, fn, &hiddenVis);
+                g_everHidFlags |= HF_SessionListRank;
+                auto& entry = g_cachedMenuRankHides[key];
+                entry.ref = MakeCachedObjRef(obj);
+                entry.flagBit = HF_SessionListRank;
+                entry.currentlyHidden = true;
+                SetWidgetOpacity(obj, 0.0f);
+                struct SetVisParams { SDK::ESlateVisibility InVisibility; uint8_t ExtraPad[0x1F]{}; } hiddenParams{};
+                hiddenParams.InVisibility = SDK::ESlateVisibility::Hidden;
+                origPE(obj, fn, &hiddenParams);
                 return true;
             }
         }
@@ -6035,8 +6492,10 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
             if (it != g_cachedMenuRankHides.end() && (it->second.flagBit & hfFast) != 0) {
                 const float reqOpacity = *reinterpret_cast<const float*>(params);
                 if (reqOpacity > 0.0f) {
-                    float zeroOpacity = 0.0f;
-                    origPE(obj, fn, &zeroOpacity);
+                    g_everHidFlags |= it->second.flagBit;
+                    struct SetOpacityParams { float InOpacity; uint8_t ExtraPad[0x1C]{}; } zeroParams{};
+                    zeroParams.InOpacity = 0.0f;
+                    origPE(obj, fn, &zeroParams);
                     HideWidgetPreservingOrigVis(obj, g_menuRankSavedVis);
                     it->second.currentlyHidden = true;
                     return true;
@@ -6051,32 +6510,44 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
             fn == g_setBrushResourceObjectFunc || fn == g_setBrushFunc || fn == g_setTexParamFunc)) {
         const uint32_t hf = hfFast;
         if ((hf & (HF_MainMenuRank | HF_PlayerMatchRank | HF_SessionListRank)) != 0 && !IsArchetypeOrCDOFast(obj)) {
-            if (fn == g_setBrushFromTextureFunc || fn == g_setBrushResourceObjectFunc) {
-                SDK::UObject* texObj = *reinterpret_cast<SDK::UObject* const*>(params);
-                if ((IsLikelyValidPtr(texObj) && IsRankTextureObject(texObj)) || IsMenuRankImageWidget(obj)) {
-                    const uint32_t screenFlag = FindMenuRankScreenFlagFast(obj);
-                    if (screenFlag != HF_None && (hf & screenFlag) != 0) {
+            const uint32_t screenFlag = FindMenuRankScreenFlagFast(obj);
+            if (screenFlag != HF_None && (hf & screenFlag) != 0) {
+                if (fn == g_setBrushFromTextureFunc || fn == g_setBrushResourceObjectFunc) {
+                    void* rawTex = nullptr;
+                    SDK::UObject* texObj = SafeReadPtrSEH(params, &rawTex) ? reinterpret_cast<SDK::UObject*>(rawTex) : nullptr;
+                    if ((IsLiveUObjectFast(texObj) && IsRankTextureObject(texObj)) || IsMenuRankImageWidget(obj)) {
                         origPE(obj, fn, params);
                         HideAndCacheMenuRankWidget(obj, screenFlag);
                         return true;
                     }
                 }
-            }
-            else if (fn == g_setBrushFromSoftTextureFunc || fn == g_setBrushFunc) {
-                const uint32_t screenFlag = FindMenuRankScreenFlagFast(obj);
-                if (screenFlag != HF_None && (hf & screenFlag) != 0) {
+                else if (fn == g_setBrushFunc) {
+                    const auto* inBrush = reinterpret_cast<const decltype(SDK::UImage::Brush)*>(params);
+                    void* rawRes = nullptr;
+                    SDK::UObject* incomingRes = SafeReadPtrSEH(&inBrush->ResourceObject, &rawRes)
+                        ? reinterpret_cast<SDK::UObject*>(rawRes) : nullptr;
+                    const bool isRank =
+                        (IsLiveUObjectFast(incomingRes) && IsRankTextureObject(incomingRes)) ||
+                        IsMenuRankImageWidget(obj);
+                    if (isRank) {
+                        origPE(obj, fn, params);
+                        HideAndCacheMenuRankWidget(obj, screenFlag);
+                        return true;
+                    }
+                }
+                else if (fn == g_setBrushFromSoftTextureFunc) {
+                    const bool wasRank = IsMenuRankImageWidget(obj);
                     origPE(obj, fn, params);
-                    if (IsMenuRankImageWidget(obj)) {
+                    if (wasRank || IsMenuRankImageWidget(obj)) {
                         HideAndCacheMenuRankWidget(obj, screenFlag);
                     }
                     return true;
                 }
-            }
-            else if (fn == g_setTexParamFunc) {
-                SDK::UObject* texObj = *reinterpret_cast<SDK::UObject* const*>(reinterpret_cast<const uint8_t*>(params) + 0x08);
-                if (IsLikelyValidPtr(texObj) && IsRankTextureObject(texObj)) {
-                    const uint32_t screenFlag = FindMenuRankScreenFlagFast(obj);
-                    if (screenFlag != HF_None && (hf & screenFlag) != 0) {
+                else if (fn == g_setTexParamFunc) {
+                    void* rawTex = nullptr;
+                    SDK::UObject* texObj = SafeReadPtrSEH(reinterpret_cast<const uint8_t*>(params) + 0x08, &rawTex)
+                        ? reinterpret_cast<SDK::UObject*>(rawTex) : nullptr;
+                    if (IsLiveUObjectFast(texObj) && IsRankTextureObject(texObj)) {
                         origPE(obj, fn, params);
                         SDK::UObject* outerObj = obj->Outer;
                         if (g_imageClass && IsLikelyValidPtr(outerObj) && outerObj->IsA(g_imageClass) && !IsArchetypeOrCDOFast(outerObj)) {
@@ -6092,7 +6563,7 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
         }
     }
 
-    // 0b. Immediately drop cached HUD/Result pointers before UMG teardown / GC on screen transitions
+    // 0b. Immediately drop cached HUD/Result/Makuai pointers before UMG teardown / GC on screen transitions
     if (fn && IsDestructFunc(fn) && obj && obj->Class && !obj->IsDefaultObject()) {
         const uint8_t scTag = ClassifyScreenClass(obj);
         if (scTag == SC_HudPlayer || scTag == SC_HudRoot) {
@@ -6101,10 +6572,19 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
             g_stoppedRankAnim.clear();
             g_rankAnimsByClass.clear();
         }
+        else if (scTag == SC_Makuai) {
+            const auto key = reinterpret_cast<uintptr_t>(obj);
+            g_seenMakuai.erase(key);
+            g_makuaiSavedVis.erase(key);
+            g_capturedMakuaiName.erase(key);
+            g_makuaiHideNameSideActive.erase(key);
+        }
         else if (scTag == SC_ResultNew) {
+            const auto key = reinterpret_cast<uintptr_t>(obj);
             g_cachedResultBonusRP.Clear();
             g_resultNewSavedVis.clear();
-            g_resultNewPlayerState.erase(reinterpret_cast<uintptr_t>(obj));
+            g_resultNewPlayerState.erase(key);
+            g_seenResultNew.erase(key);
         }
         else if (scTag == SC_MainMenu || scTag == SC_PlayerMatchRoom ||
             scTag == SC_PlayerMatchList || scTag == SC_SessionList) {
@@ -6132,6 +6612,7 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
     // 1. Manual full rescan request (re-resolves late GObjects refs, FName IDs, and character names)
     if (g_rescanCharNamesRequested.exchange(false, std::memory_order_acq_rel)) {
         std::memset(g_screenClassCache, 0, sizeof(g_screenClassCache));
+        g_runtimeRefRetryCount = 0;
         RefreshMissingRuntimeRefs();
         g_nameIdsInitialized = false;
         EnsureCachedNameIds();
@@ -6191,7 +6672,10 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
     // 4. Low-frequency fallback sweep (every 2500ms)
     if ((now - g_lastSweepTick >= kFallbackSweepIntervalMs) && !isSequenceCallback()) {
         g_lastSweepTick = now;
-        if (HasMissingRuntimeRefs()) {
+        if (HasMissingRuntimeRefs() && g_runtimeRefRetryCount < kMaxRuntimeRefRetries &&
+            (g_lastRuntimeRefRetryTick == 0 || now - g_lastRuntimeRefRetryTick >= 5000)) {
+            g_lastRuntimeRefRetryTick = now;
+            ++g_runtimeRefRetryCount;
             RefreshMissingRuntimeRefs();
             if (!g_nameIdsInitialized) {
                 EnsureCachedNameIds();
@@ -6246,7 +6730,7 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                 SDK::UObject* Texture;
             };
             const auto* p = reinterpret_cast<const SetFighterNameTex2InParams*>(params);
-            if ((p->side == 0 || p->side == 1) && IsLikelyValidPtr(p->Texture)) {
+            if ((p->side == 0 || p->side == 1) && IsLiveUObjectFast(p->Texture)) {
                 g_capturedNameTex2[reinterpret_cast<uintptr_t>(obj)][static_cast<size_t>(p->side)] = MakeCachedObjRef(p->Texture);
             }
             if (g_modEnabled.load(std::memory_order_relaxed)) {
@@ -6260,7 +6744,7 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                 SDK::UObject* Texture;
             };
             const auto* p = reinterpret_cast<const SetPlatformIconInParams*>(params);
-            if ((p->side == 0 || p->side == 1) && IsLikelyValidPtr(p->Texture)) {
+            if ((p->side == 0 || p->side == 1) && IsLiveUObjectFast(p->Texture)) {
                 g_capturedPlatformTex[reinterpret_cast<uintptr_t>(obj)][static_cast<size_t>(p->side)] = MakeCachedObjRef(p->Texture);
             }
         }
@@ -6315,34 +6799,44 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
     return false;
 }
 
+// Pure-POD SEH wrapper (no C++ objects with destructors -> MSVC C2712 safe)
+static bool OnTranquilityProcessEventSEH(SDK::UObject* obj, SDK::UFunction* fn, void* params, ProcessEventFn origPE) {
+    bool handled = false;
+    __try {
+        handled = OnTranquilityProcessEventBody(obj, fn, params, origPE);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        handled = false;
+    }
+    return handled;
+}
+
 static bool __fastcall OnTranquilityProcessEvent(SDK::UObject* obj, SDK::UFunction* fn, void* params, ProcessEventFn origPE) {
-    if (t_inTranqHook) return false;
-    g_peAnyThreadHits.fetch_add(1, std::memory_order_relaxed);
+    if (g_shuttingDown.load(std::memory_order_acquire) || t_inTranqHook) return false;
 
     const DWORD curTid = GetCurrentThreadId();
-    const DWORD gameTid = g_gameThreadId.load(std::memory_order_relaxed);
+    DWORD gameTid = g_gameThreadId.load(std::memory_order_acquire);
     if (gameTid != 0 && curTid != gameTid) {
         // Self-heal if g_gameThreadId latched onto a transient boot/overlay window thread:
         // UMG widgets only dispatch ProcessEvent on the true UE GameThread.
-        if (g_peGameThreadHits.load(std::memory_order_relaxed) == 0 &&
-            IsLikelyValidPtr(obj) && g_widgetClass && IsLikelyValidPtr(obj->Class) && obj->IsA(g_widgetClass)) {
-            g_gameThreadId.store(curTid, std::memory_order_relaxed);
+        if (!g_peGameThreadSeen.load(std::memory_order_acquire) &&
+            IsLikelyValidUObjectPtr(obj) && g_widgetClass && IsLikelyValidUObjectPtr(obj->Class) && obj->IsA(g_widgetClass)) {
+            if (!g_gameThreadId.compare_exchange_strong(gameTid, curTid, std::memory_order_acq_rel)) {
+                if (gameTid != curTid) return false;
+            }
         }
         else {
             return false;
         }
     }
 
-    g_peGameThreadHits.fetch_add(1, std::memory_order_relaxed);
+    if (!g_peGameThreadSeen.load(std::memory_order_relaxed)) {
+        g_peGameThreadSeen.store(true, std::memory_order_release);
+    }
 
-    bool handled = false;
     t_inTranqHook = true;
-    __try {
-        handled = OnTranquilityProcessEventBody(obj, fn, params, origPE);
-    }
-    __finally {
-        t_inTranqHook = false;
-    }
+    const bool handled = OnTranquilityProcessEventSEH(obj, fn, params, origPE);
+    t_inTranqHook = false;
     return handled;
 }
 
@@ -6357,6 +6851,9 @@ static void SetModEnabledState(bool newState) {
         g_fastToggleDirty.store(true, std::memory_order_release);
         g_applyRequested.store(true, std::memory_order_release);
     }
+    else {
+        TriggerProcessEventRecoveryAsync();
+    }
 }
 
 // ------------------------- DirectX 12 + ImGui -------------------------
@@ -6366,29 +6863,44 @@ struct SrvHeapAllocator {
     D3D12_CPU_DESCRIPTOR_HANDLE cpuStart{};
     D3D12_GPU_DESCRIPTOR_HANDLE gpuStart{};
     UINT incSize = 0;
+    UINT capacity = 0;
     std::vector<UINT> freeIndices;
+    std::vector<uint8_t> allocated;
 
-    void Create(ID3D12Device* device, ID3D12DescriptorHeap* srvHeap, UINT capacity) {
+    void Create(ID3D12Device* device, ID3D12DescriptorHeap* srvHeap, UINT cap) {
         heap = srvHeap;
         cpuStart = heap->GetCPUDescriptorHandleForHeapStart();
         gpuStart = heap->GetGPUDescriptorHandleForHeapStart();
         incSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        capacity = cap;
         freeIndices.clear();
-        freeIndices.reserve(capacity);
-        for (UINT i = capacity; i > 0; --i) freeIndices.push_back(i - 1);
+        freeIndices.reserve(cap);
+        allocated.assign(cap, 0);
+        for (UINT i = cap; i > 0; --i) freeIndices.push_back(i - 1);
     }
 
     void Alloc(D3D12_CPU_DESCRIPTOR_HANDLE* outCpu, D3D12_GPU_DESCRIPTOR_HANDLE* outGpu) {
-        if (freeIndices.empty()) return;
+        if (!outCpu || !outGpu) return;
+        if (freeIndices.empty()) {
+            outCpu->ptr = 0;
+            outGpu->ptr = 0;
+            return;
+        }
         const UINT idx = freeIndices.back();
         freeIndices.pop_back();
+        if (idx < allocated.size()) allocated[idx] = 1;
         outCpu->ptr = cpuStart.ptr + static_cast<SIZE_T>(idx) * incSize;
         outGpu->ptr = gpuStart.ptr + static_cast<UINT64>(idx) * incSize;
     }
 
     void Free(D3D12_CPU_DESCRIPTOR_HANDLE cpu) {
-        if (incSize == 0 || cpu.ptr < cpuStart.ptr) return;
-        freeIndices.push_back(static_cast<UINT>((cpu.ptr - cpuStart.ptr) / incSize));
+        if (incSize == 0 || capacity == 0 || cpu.ptr < cpuStart.ptr) return;
+        const SIZE_T diff = cpu.ptr - cpuStart.ptr;
+        if ((diff % incSize) != 0) return;
+        const SIZE_T idx = diff / incSize;
+        if (idx >= capacity || !allocated[idx]) return;
+        allocated[idx] = 0;
+        freeIndices.push_back(static_cast<UINT>(idx));
     }
 };
 
@@ -6408,9 +6920,14 @@ static ResizeBuffersFn oResizeBuffers = nullptr;
 static ExecuteCommandListsFn oExecuteCommandLists = nullptr;
 static std::atomic<WNDPROC> g_origWndProc{ nullptr };
 
-static std::mutex g_dxMutex;
-static ID3D12Device* g_device = nullptr;
-static ID3D12CommandQueue* g_commandQueue = nullptr;
+// Lock order invariant: always acquire g_dxMutex BEFORE g_imguiMutex if both are needed.
+static std::recursive_mutex g_dxMutex;
+static std::recursive_mutex g_imguiMutex;
+static std::atomic<ID3D12Device*> g_device{ nullptr };
+static std::atomic<ID3D12CommandQueue*> g_commandQueue{ nullptr };
+static IDXGISwapChain* g_swapChain = nullptr;
+static DXGI_FORMAT g_rtvFormat = DXGI_FORMAT_UNKNOWN;
+static UINT g_numFramesInFlight = 0;
 static ID3D12DescriptorHeap* g_rtvHeap = nullptr;
 static ID3D12DescriptorHeap* g_srvHeap = nullptr;
 static ID3D12GraphicsCommandList* g_cmdList = nullptr;
@@ -6422,14 +6939,21 @@ static std::vector<FrameContext> g_frames;
 static HWND g_hwnd = nullptr;
 static std::atomic<bool> g_imguiReady{ false };
 static bool g_recreateTargets = false;
+static bool g_reinitImGui = false;
+static int g_imguiInitTries = 0;
+static std::string g_pendingShellUrl;
 
 static void WaitForGpuIdle() {
-    if (!g_commandQueue || !g_fence || !g_fenceEvent) return;
+    ID3D12CommandQueue* queue = g_commandQueue.load(std::memory_order_acquire);
+    if (!queue || !g_fence || !g_fenceEvent) return;
+    if (g_fence->GetCompletedValue() == UINT64_MAX) return; // Device removed
     const UINT64 target = ++g_fenceValue;
-    if (SUCCEEDED(g_commandQueue->Signal(g_fence, target))) {
-        if (g_fence->GetCompletedValue() < target) {
-            g_fence->SetEventOnCompletion(target, g_fenceEvent);
-            WaitForSingleObject(g_fenceEvent, INFINITE);
+    if (SUCCEEDED(queue->Signal(g_fence, target))) {
+        const UINT64 completed = g_fence->GetCompletedValue();
+        if (completed != UINT64_MAX && completed < target) {
+            if (SUCCEEDED(g_fence->SetEventOnCompletion(target, g_fenceEvent))) {
+                WaitForSingleObject(g_fenceEvent, 2000);
+            }
         }
     }
 }
@@ -6443,14 +6967,54 @@ static void ReleaseRenderTargets() {
     }
 }
 
-static void CreateRenderTargets(IDXGISwapChain3* swapChain) {
+static void CleanupPartialImGuiInit() {
+    ReleaseRenderTargets();
+    for (auto& f : g_frames) {
+        if (f.allocator) {
+            f.allocator->Release();
+            f.allocator = nullptr;
+        }
+    }
+    g_frames.clear();
+    if (g_cmdList) { g_cmdList->Release();    g_cmdList = nullptr; }
+    if (g_rtvHeap) { g_rtvHeap->Release();    g_rtvHeap = nullptr; }
+    if (g_fence) { g_fence->Release();      g_fence = nullptr; }
+    if (g_fenceEvent) { CloseHandle(g_fenceEvent); g_fenceEvent = nullptr; }
+    if (g_srvHeap) { g_srvHeap->Release();    g_srvHeap = nullptr; }
+    g_fenceValue = 0;
+}
+
+static void ShutdownImGuiDX12() {
+    std::lock_guard<std::recursive_mutex> imguiLock(g_imguiMutex);
+    if (g_imguiReady.exchange(false, std::memory_order_acq_rel)) {
+        ImGui_ImplDX12_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+    }
+    CleanupPartialImGuiInit();
+    g_swapChain = nullptr;
+    g_rtvFormat = DXGI_FORMAT_UNKNOWN;
+    g_numFramesInFlight = 0;
+    g_recreateTargets = false;
+    g_reinitImGui = false;
+}
+
+static bool CreateRenderTargets(IDXGISwapChain3* swapChain) {
+    ID3D12Device* dev = g_device.load(std::memory_order_acquire);
+    if (!dev || !swapChain) return false;
+
     DXGI_SWAP_CHAIN_DESC sd{};
-    swapChain->GetDesc(&sd);
+    if (FAILED(swapChain->GetDesc(&sd)) || sd.BufferCount == 0) return false;
     const UINT count = sd.BufferCount;
 
-    if (g_frames.size() != count) {
+    ReleaseRenderTargets();
+
+    if (g_frames.size() != count || !g_rtvHeap) {
         for (auto& f : g_frames) {
-            if (f.allocator) f.allocator->Release();
+            if (f.allocator) {
+                f.allocator->Release();
+                f.allocator = nullptr;
+            }
         }
         g_frames.clear();
         if (g_rtvHeap) {
@@ -6462,47 +7026,97 @@ static void CreateRenderTargets(IDXGISwapChain3* swapChain) {
         rtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         rtvDesc.NumDescriptors = count;
         rtvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-        if (FAILED(g_device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&g_rtvHeap)))) return;
+        if (FAILED(dev->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&g_rtvHeap))) || !g_rtvHeap) {
+            return false;
+        }
 
         g_frames.resize(count);
         for (UINT i = 0; i < count; ++i) {
-            g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_frames[i].allocator));
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_frames[i].allocator))) ||
+                !g_frames[i].allocator) {
+                ReleaseRenderTargets();
+                for (auto& f : g_frames) {
+                    if (f.allocator) { f.allocator->Release(); f.allocator = nullptr; }
+                }
+                g_frames.clear();
+                g_rtvHeap->Release();
+                g_rtvHeap = nullptr;
+                return false;
+            }
         }
     }
 
-    const UINT rtvStep = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const UINT rtvStep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = g_rtvHeap->GetCPUDescriptorHandleForHeapStart();
     for (UINT i = 0; i < count; ++i) {
         g_frames[i].rtvHandle = rtvHandle;
-        if (SUCCEEDED(swapChain->GetBuffer(i, IID_PPV_ARGS(&g_frames[i].renderTarget)))) {
-            g_device->CreateRenderTargetView(g_frames[i].renderTarget, nullptr, rtvHandle);
+        if (FAILED(swapChain->GetBuffer(i, IID_PPV_ARGS(&g_frames[i].renderTarget))) || !g_frames[i].renderTarget) {
+            ReleaseRenderTargets();
+            return false;
         }
+        dev->CreateRenderTargetView(g_frames[i].renderTarget, nullptr, rtvHandle);
         rtvHandle.ptr += rtvStep;
     }
+
     g_recreateTargets = false;
+    return true;
+}
+
+static inline bool AnyOverlayUiOpen() {
+    return g_menuOpen.load(std::memory_order_relaxed) ||
+        g_firstTimeSetupOpen.load(std::memory_order_relaxed) ||
+        g_updatePopupOpen.load(std::memory_order_relaxed);
+}
+
+static inline uint8_t MouseMsgButtonMask(UINT msg, WPARAM wParam, bool* outIsDown, bool* outIsUp) {
+    *outIsDown = false;
+    *outIsUp = false;
+    switch (msg) {
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: *outIsDown = true; return 1u << 0;
+    case WM_LBUTTONUP:                          *outIsUp = true; return 1u << 0;
+    case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: *outIsDown = true; return 1u << 1;
+    case WM_RBUTTONUP:                          *outIsUp = true; return 1u << 1;
+    case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: *outIsDown = true; return 1u << 2;
+    case WM_MBUTTONUP:                          *outIsUp = true; return 1u << 2;
+    case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK:
+        *outIsDown = true;
+        return (GET_XBUTTON_WPARAM(wParam) == XBUTTON2) ? (1u << 4) : (1u << 3);
+    case WM_XBUTTONUP:
+        *outIsUp = true;
+        return (GET_XBUTTON_WPARAM(wParam) == XBUTTON2) ? (1u << 4) : (1u << 3);
+    default:
+        return 0;
+    }
 }
 
 static LRESULT CALLBACK hkWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    static bool s_swallowedKey[256]{};
+    static uint8_t s_swallowedMouseBtn = 0;
+
     if (msg == WM_CLOSE || msg == WM_DESTROY) {
+        g_shuttingDown.store(true, std::memory_order_release);
         FlushPendingConfigSync();
     }
+    else if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && wParam == FALSE)) {
+        SetRebindTarget(RebindTarget::None);
+        std::memset(s_swallowedKey, 0, sizeof(s_swallowedKey));
+        s_swallowedMouseBtn = 0;
+    }
 
-    const bool anyUiOpen = g_menuOpen.load(std::memory_order_relaxed) ||
-        g_firstTimeSetupOpen.load(std::memory_order_relaxed) ||
-        g_updatePopupOpen.load(std::memory_order_relaxed);
+    const bool anyUiOpen = AnyOverlayUiOpen();
     const bool imguiReady = g_imguiReady.load(std::memory_order_acquire);
-    const bool typingInTextBox = anyUiOpen && imguiReady && ImGui::GetIO().WantTextInput;
 
     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !(lParam & 0x40000000)) {
         const int target = g_rebindTarget.load(std::memory_order_relaxed);
         if (target != static_cast<int>(RebindTarget::None)) {
+            if (wParam < 256) s_swallowedKey[wParam] = true;
             if (wParam == VK_ESCAPE) {
                 SetRebindTarget(RebindTarget::None);
                 return 0;
             }
             if (IsModifierKey(wParam)) return 0;
 
-            const KeyBind newBind{ static_cast<int>(wParam), GetCurrentModifiers() };
+            const KeyBind newBind{ static_cast<int>(wParam), GetCurrentModifiers(true) };
             bool updated = false;
             bool shouldSave = false;
             {
@@ -6515,6 +7129,7 @@ static LRESULT CALLBACK hkWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                     g_cfg.menuBind = newBind;
                     updated = true;
                 }
+                if (updated) SyncFastConfigAtomicsLocked(g_cfg);
                 shouldSave = updated && g_cfg.keybindsConfigured;
             }
             if (shouldSave) SaveConfig();
@@ -6523,58 +7138,94 @@ static LRESULT CALLBACK hkWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         }
 
         if (!g_firstTimeSetupOpen.load(std::memory_order_relaxed) &&
-            !IsAnotherModRebinding() &&
-            !typingInTextBox &&
             !IsModifierKey(wParam)) {
-            const KeyBind pressed{ static_cast<int>(wParam), GetCurrentModifiers() };
-            KeyBind menuBind{};
-            KeyBind toggleModBind{};
-            bool allowToggleKey = true;
-            {
-                std::lock_guard<std::mutex> lock(g_cfgMutex);
-                menuBind = g_cfg.menuBind;
-                toggleModBind = g_cfg.toggleModBind;
-                allowToggleKey = g_cfg.enableToggleKeybind;
-            }
+            const int pressedVk = static_cast<int>(wParam);
+            const uint64_t menuPacked = g_menuBindPacked.load(std::memory_order_relaxed);
+            const uint64_t togglePacked = g_toggleBindPacked.load(std::memory_order_relaxed);
+            const bool allowToggleKey = g_enableToggleKeybindFast.load(std::memory_order_relaxed);
 
-            if (pressed == menuBind) {
-                g_menuOpen.store(!g_menuOpen.load(std::memory_order_relaxed), std::memory_order_relaxed);
-                return 0;
-            }
-            if (allowToggleKey && pressed == toggleModBind && g_resolverReady.load(std::memory_order_acquire)) {
-                static ULONGLONG s_lastToggleKeyTick = 0;
-                const ULONGLONG nowTick = GetTickCount64();
-                if (nowTick - s_lastToggleKeyTick >= 250) {
-                    s_lastToggleKeyTick = nowTick;
-                    SetModEnabledState(!g_modEnabled.load(std::memory_order_relaxed));
+            const bool vkMatchesMenu = (pressedVk == UnpackKeyBindVk(menuPacked));
+            const bool vkMatchesToggle = allowToggleKey && (pressedVk == UnpackKeyBindVk(togglePacked));
+
+            if ((vkMatchesMenu || vkMatchesToggle) && !IsAnotherModRebinding()) {
+                const uint32_t mods = GetCurrentModifiers(true);
+                if (vkMatchesMenu && mods == UnpackKeyBindMods(menuPacked)) {
+                    const bool nextOpen = !g_menuOpen.load(std::memory_order_relaxed);
+                    g_menuOpen.store(nextOpen, std::memory_order_relaxed);
+                    if (!nextOpen) SetRebindTarget(RebindTarget::None);
+                    if (wParam < 256) s_swallowedKey[wParam] = true;
+                    return 0;
                 }
-                return 0;
+                if (vkMatchesToggle && mods == UnpackKeyBindMods(togglePacked) &&
+                    g_resolverReady.load(std::memory_order_acquire)) {
+                    static ULONGLONG s_lastToggleKeyTick = 0;
+                    const ULONGLONG nowTick = GetTickCount64();
+                    if (nowTick - s_lastToggleKeyTick >= 250) {
+                        s_lastToggleKeyTick = nowTick;
+                        SetModEnabledState(!g_modEnabled.load(std::memory_order_relaxed));
+                    }
+                    if (wParam < 256) s_swallowedKey[wParam] = true;
+                    return 0;
+                }
             }
         }
     }
 
-    if (anyUiOpen && imguiReady) {
-        ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
-        const ImGuiIO& io = ImGui::GetIO();
-        switch (msg) {
-        case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
-        case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
-        case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
-        case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_MOUSEMOVE:
-            if (io.WantCaptureMouse) return TRUE;
-            break;
-        case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
-        case WM_CHAR: case WM_SYSCHAR:
-            if (io.WantCaptureKeyboard) return TRUE;
-            break;
-        default:
-            break;
+    bool isMouseDown = false;
+    bool isMouseUp = false;
+    const uint8_t mouseBtnMask = MouseMsgButtonMask(msg, wParam, &isMouseDown, &isMouseUp);
+    const bool isMouseWheel = (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL);
+    const bool matchingSwallowedUp = isMouseUp && ((s_swallowedMouseBtn & mouseBtnMask) != 0);
+
+    bool wantCaptureMouseNow = false;
+    if (imguiReady && (anyUiOpen || matchingSwallowedUp)) {
+        std::lock_guard<std::recursive_mutex> lock(g_imguiMutex);
+        if (g_imguiReady.load(std::memory_order_acquire)) {
+            ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
+            wantCaptureMouseNow = anyUiOpen && ImGui::GetIO().WantCaptureMouse;
         }
+    }
+
+    if (isMouseDown && wantCaptureMouseNow) {
+        s_swallowedMouseBtn |= mouseBtnMask;
+        return 0;
+    }
+    if (matchingSwallowedUp) {
+        s_swallowedMouseBtn &= static_cast<uint8_t>(~mouseBtnMask);
+        return 0;
+    }
+    if (isMouseWheel && wantCaptureMouseNow) {
+        return 0;
+    }
+
+    if ((msg == WM_KEYUP || msg == WM_SYSKEYUP) && wParam < 256 && s_swallowedKey[wParam]) {
+        s_swallowedKey[wParam] = false;
+        return 0;
     }
 
     WNDPROC prev = g_origWndProc.load(std::memory_order_acquire);
     return prev ? CallWindowProcW(prev, hwnd, msg, wParam, lParam)
         : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static DWORD WINAPI OpenUrlWorkerThread(LPVOID param) {
+    std::string* url = static_cast<std::string*>(param);
+    if (url) {
+        if (IsHttpOrHttpsUrl(*url, kIsTestBuild)) {
+            ShellExecuteA(nullptr, "open", url->c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        delete url;
+    }
+    return 0;
+}
+
+static void OpenUrlAsync(const std::string& url) {
+    if (!IsHttpOrHttpsUrl(url, kIsTestBuild)) return;
+    auto* copy = new (std::nothrow) std::string(url);
+    if (!copy) return;
+    HANDLE t = CreateThread(nullptr, 0, OpenUrlWorkerThread, copy, 0, nullptr);
+    if (t) CloseHandle(t);
+    else delete copy;
 }
 
 static void HelpMarker(const char* desc) {
@@ -6607,8 +7258,26 @@ static void TextLink(const char* label, const char* url) {
             ImGui::EndTooltip();
         }
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            ShellExecuteA(nullptr, "open", url, nullptr, nullptr, SW_SHOWNORMAL);
+            g_pendingShellUrl = url;
         }
+    }
+}
+
+static void DrawRebindButton(
+    const char* actionName,
+    RebindTarget targetKind,
+    int currentTarget,
+    const std::string& heldMods,
+    const std::string& bindStr,
+    const char* suffix
+) {
+    if (currentTarget == static_cast<int>(targetKind)) {
+        std::string prompt = std::string(actionName) + ": " + heldMods + "Press key... (ESC to cancel)";
+        ImGui::Button(prompt.c_str());
+    }
+    else {
+        std::string label = std::string(actionName) + " Shortcut: " + bindStr + " " + suffix;
+        if (ImGui::Button(label.c_str())) SetRebindTarget(targetKind);
     }
 }
 
@@ -6623,15 +7292,17 @@ static void PositionBadgeWindow(
     bool& applyCustomPosOnce
 ) {
     constexpr float kMargin = 12.0f;
+    const float maxX = (std::max)(0.0f, io.DisplaySize.x - 40.0f);
+    const float maxY = (std::max)(0.0f, io.DisplaySize.y - 20.0f);
     if (anchor == BadgeAnchor::Custom) {
         if (customX < 0 || customY < 0) {
             customX = static_cast<int>(kMargin);
-            customY = static_cast<int>(ClampFloat(io.DisplaySize.y - 52.0f, kMargin, io.DisplaySize.y - 20.0f));
+            customY = static_cast<int>(std::clamp(io.DisplaySize.y - 52.0f, kMargin, (std::max)(kMargin, maxY)));
             applyCustomPosOnce = true;
         }
         if (!draggableNow || applyCustomPosOnce) {
-            const float cx = ClampFloat(static_cast<float>(customX), 0.0f, ClampFloat(io.DisplaySize.x - 40.0f, 0.0f, io.DisplaySize.x));
-            const float cy = ClampFloat(static_cast<float>(customY), 0.0f, ClampFloat(io.DisplaySize.y - 20.0f, 0.0f, io.DisplaySize.y));
+            const float cx = std::clamp(static_cast<float>(customX), 0.0f, maxX);
+            const float cy = std::clamp(static_cast<float>(customY), 0.0f, maxY);
             ImGui::SetNextWindowPos(ImVec2(cx, cy), ImGuiCond_Always, ImVec2(0.0f, 0.0f));
             applyCustomPosOnce = false;
         }
@@ -6682,13 +7353,16 @@ static std::vector<ChangelogSegment> ParseChangelogSegments(const std::string& r
         }
 
         const size_t closeBracket = raw.find(']', openBracket + 1);
-        const bool hasParen = (closeBracket != std::string::npos &&
-            closeBracket + 1 < raw.size() &&
-            raw[closeBracket + 1] == '(');
+        if (closeBracket == std::string::npos) {
+            out.push_back({ false, raw.substr(pos), {} });
+            break;
+        }
+
+        const bool hasParen = (closeBracket + 1 < raw.size() && raw[closeBracket + 1] == '(');
         const size_t closeParen = hasParen ? raw.find(')', closeBracket + 2) : std::string::npos;
 
         if (!hasParen || closeParen == std::string::npos) {
-            out.push_back({ false, raw.substr(pos, closeBracket - openBracket + 1), {} });
+            out.push_back({ false, raw.substr(pos, closeBracket - pos + 1), {} });
             pos = closeBracket + 1;
             continue;
         }
@@ -6699,7 +7373,7 @@ static std::vector<ChangelogSegment> ParseChangelogSegments(const std::string& r
 
         const std::string label = raw.substr(openBracket + 1, closeBracket - (openBracket + 1));
         const std::string url = raw.substr(closeBracket + 2, closeParen - (closeBracket + 2));
-        if (!label.empty() && !url.empty()) {
+        if (!label.empty() && IsHttpOrHttpsUrl(url, kIsTestBuild)) {
             out.push_back({ true, label, url });
         }
         else {
@@ -6713,42 +7387,51 @@ static std::vector<ChangelogSegment> ParseChangelogSegments(const std::string& r
 }
 
 static void DrawChangelogWithLinks(const std::string& rawChangelog, float wrapWidth) {
-    const ImVec4 linkCol = ImVec4(0.40f, 0.72f, 1.00f, 1.00f);
-    const ImVec4 hoverCol = ImVec4(0.60f, 0.85f, 1.00f, 1.00f);
+    static std::string s_cachedRawChangelog;
+    static std::vector<ChangelogSegment> s_cachedSegments;
+    if (rawChangelog != s_cachedRawChangelog) {
+        s_cachedSegments = ParseChangelogSegments(rawChangelog);
+        s_cachedRawChangelog = rawChangelog;
+    }
+
     const float maxRight = ImGui::GetCursorPosX() + wrapWidth;
+    const float leftPad = ImGui::GetStyle().WindowPadding.x;
     int idCounter = 0;
 
-    const std::vector<ChangelogSegment> segments = ParseChangelogSegments(rawChangelog);
-    for (const auto& seg : segments) {
+    for (const auto& seg : s_cachedSegments) {
         if (!seg.isLink) {
+            const char* base = seg.text.data();
+            const size_t textLen = seg.text.size();
             size_t lineStart = 0;
-            while (lineStart <= seg.text.size()) {
+            while (lineStart <= textLen) {
                 const size_t nl = seg.text.find('\n', lineStart);
                 const bool hasNewline = (nl != std::string::npos);
-                std::string piece = hasNewline
-                    ? seg.text.substr(lineStart, nl - lineStart)
-                    : seg.text.substr(lineStart);
+                const size_t lineEnd = hasNewline ? nl : textLen;
 
-                size_t wordStart = 0;
-                while (wordStart < piece.size()) {
-                    const size_t spacePos = piece.find(' ', wordStart);
-                    const std::string token = (spacePos == std::string::npos)
-                        ? piece.substr(wordStart)
-                        : piece.substr(wordStart, spacePos - wordStart + 1);
+                size_t wordStart = lineStart;
+                while (wordStart < lineEnd) {
+                    size_t spacePos = seg.text.find(' ', wordStart);
+                    if (spacePos == std::string::npos || spacePos >= lineEnd) {
+                        spacePos = lineEnd;
+                    }
+                    else {
+                        ++spacePos; // Include trailing space
+                    }
 
-                    const float tokenW = ImGui::CalcTextSize(token.c_str()).x;
-                    if (ImGui::GetCursorPosX() > ImGui::GetStyle().WindowPadding.x &&
+                    const char* tokBegin = base + wordStart;
+                    const char* tokEnd = base + spacePos;
+                    const float tokenW = ImGui::CalcTextSize(tokBegin, tokEnd).x;
+                    if (ImGui::GetCursorPosX() > leftPad &&
                         ImGui::GetCursorPosX() + tokenW > maxRight) {
                         ImGui::NewLine();
                     }
 
                     ImGui::PushID(idCounter++);
-                    ImGui::TextUnformatted(token.c_str());
+                    ImGui::TextUnformatted(tokBegin, tokEnd);
                     ImGui::PopID();
                     ImGui::SameLine(0.0f, 0.0f);
 
-                    if (spacePos == std::string::npos) break;
-                    wordStart = spacePos + 1;
+                    wordStart = spacePos;
                 }
 
                 if (hasNewline) {
@@ -6762,36 +7445,31 @@ static void DrawChangelogWithLinks(const std::string& rawChangelog, float wrapWi
         }
         else {
             const float linkW = ImGui::CalcTextSize(seg.text.c_str()).x;
-            if (ImGui::GetCursorPosX() > ImGui::GetStyle().WindowPadding.x &&
+            if (ImGui::GetCursorPosX() > leftPad &&
                 ImGui::GetCursorPosX() + linkW > maxRight) {
                 ImGui::NewLine();
             }
 
             ImGui::PushID(idCounter++);
-            ImGui::TextColored(linkCol, "%s", seg.text.c_str());
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                const ImVec2 min = ImGui::GetItemRectMin();
-                const ImVec2 max = ImGui::GetItemRectMax();
-                ImGui::GetWindowDrawList()->AddLine(
-                    ImVec2(min.x, max.y),
-                    ImVec2(max.x, max.y),
-                    ImGui::GetColorU32(hoverCol)
-                );
-                if (ImGui::BeginItemTooltip()) {
-                    ImGui::TextUnformatted(seg.url.c_str());
-                    ImGui::EndTooltip();
-                }
-                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                    ShellExecuteA(nullptr, "open", seg.url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                }
-            }
+            TextLink(seg.text.c_str(), seg.url.c_str());
             ImGui::PopID();
             ImGui::SameLine(0.0f, 0.0f);
         }
     }
 
     ImGui::NewLine();
+}
+
+static const UpdateInfo& GetCachedUpdateInfo() {
+    static UpdateInfo s_cached{};
+    static uint64_t s_cachedVer = 0;
+    const uint64_t curVer = g_updateInfoVersion.load(std::memory_order_acquire);
+    if (curVer != s_cachedVer) {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        s_cached = g_updateInfo;
+        s_cachedVer = curVer;
+    }
+    return s_cached;
 }
 
 static void DrawOverlays() {
@@ -6802,25 +7480,48 @@ static void DrawOverlays() {
     const bool modEnabled = g_modEnabled.load(std::memory_order_relaxed);
     const bool resolverReady = g_resolverReady.load(std::memory_order_acquire);
     const bool resolverDone = g_resolverDone.load(std::memory_order_acquire);
-    io.MouseDrawCursor = menuOpen || setupOpen || updatePopupOpen;
+    const bool wantCursor = menuOpen || setupOpen || updatePopupOpen;
+    io.MouseDrawCursor = wantCursor;
     const char* displayModTitle = kIsTestBuild ? "Tranquility [TEST]" : kModName;
 
     if (menuOpen != g_wasMenuOpen) {
         g_applyBadgeCustomPosOnce = true;
         g_applyToastCustomPosOnce = true;
-        if (!menuOpen && (g_badgePosDirty || g_toastPosDirty)) {
-            SaveConfig();
-            g_badgePosDirty = false;
-            g_toastPosDirty = false;
+        if (!menuOpen) {
+            if (g_badgePosDirty || g_toastPosDirty) {
+                SaveConfig();
+                g_badgePosDirty = false;
+                g_toastPosDirty = false;
+            }
+            if (!setupOpen && g_rebindTarget.load(std::memory_order_relaxed) != static_cast<int>(RebindTarget::None)) {
+                SetRebindTarget(RebindTarget::None);
+            }
         }
         g_wasMenuOpen = menuOpen;
     }
-
-    TranquilityConfig snap{};
-    {
-        std::lock_guard<std::mutex> lock(g_cfgMutex);
-        snap = g_cfg;
+    if (setupOpen != g_wasSetupOpen) {
+        if (!setupOpen) ReleaseSetupSlot();
+        g_wasSetupOpen = setupOpen;
     }
+    if (updatePopupOpen != g_wasUpdatePopupOpen) {
+        if (!updatePopupOpen) ReleaseUpdateSlot();
+        g_wasUpdatePopupOpen = updatePopupOpen;
+    }
+
+    const bool validDisplaySize = (io.DisplaySize.x >= 64.0f && io.DisplaySize.y >= 64.0f);
+    if (!validDisplaySize) {
+        return;
+    }
+
+    static TranquilityConfig s_cachedSnap{};
+    static uint64_t s_cachedCfgVer = 0;
+    const uint64_t curCfgVer = g_cfgVersion.load(std::memory_order_acquire);
+    if (curCfgVer != s_cachedCfgVer) {
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        s_cachedSnap = g_cfg;
+        s_cachedCfgVer = curCfgVer;
+    }
+    TranquilityConfig snap = s_cachedSnap;
 
     const float slotStride = ImGui::GetTextLineHeight() + ImGui::GetStyle().WindowPadding.y * 2.0f + 8.0f;
 
@@ -6878,6 +7579,7 @@ static void DrawOverlays() {
             std::lock_guard<std::mutex> lock(g_cfgMutex);
             g_cfg.badgeCustomX = badgeX;
             g_cfg.badgeCustomY = badgeY;
+            g_cfgVersion.fetch_add(1, std::memory_order_release);
             snap.badgeCustomX = badgeX;
             snap.badgeCustomY = badgeY;
         }
@@ -6916,23 +7618,26 @@ static void DrawOverlays() {
                 }
             }
             else {
-                ImGui::Text("%s Error: %s", displayModTitle, g_resolverStatus);
+                const std::string statusStr = GetResolverStatusCopy();
+                ImGui::Text("%s Error: %s", displayModTitle, statusStr.c_str());
             }
 
             if (draggableNow) {
                 const ImVec2 curPos = ImGui::GetWindowPos();
-                const int nx = static_cast<int>(ClampFloat(curPos.x, 0.0f, ClampFloat(io.DisplaySize.x - 40.0f, 0.0f, io.DisplaySize.x)));
-                const int ny = static_cast<int>(ClampFloat(curPos.y, 0.0f, ClampFloat(io.DisplaySize.y - 20.0f, 0.0f, io.DisplaySize.y)));
-                if (std::fabs(static_cast<float>(nx - snap.badgeCustomX)) >= 1.0f ||
-                    std::fabs(static_cast<float>(ny - snap.badgeCustomY)) >= 1.0f) {
-                        {
-                            std::lock_guard<std::mutex> lock(g_cfgMutex);
-                            g_cfg.badgeCustomX = nx;
-                            g_cfg.badgeCustomY = ny;
-                        }
-                        snap.badgeCustomX = nx;
-                        snap.badgeCustomY = ny;
-                        g_badgePosDirty = true;
+                const float maxX = (std::max)(0.0f, io.DisplaySize.x - 40.0f);
+                const float maxY = (std::max)(0.0f, io.DisplaySize.y - 20.0f);
+                const int nx = static_cast<int>(std::clamp(curPos.x, 0.0f, maxX));
+                const int ny = static_cast<int>(std::clamp(curPos.y, 0.0f, maxY));
+                if (nx != snap.badgeCustomX || ny != snap.badgeCustomY) {
+                    {
+                        std::lock_guard<std::mutex> lock(g_cfgMutex);
+                        g_cfg.badgeCustomX = nx;
+                        g_cfg.badgeCustomY = ny;
+                        g_cfgVersion.fetch_add(1, std::memory_order_release);
+                    }
+                    snap.badgeCustomX = nx;
+                    snap.badgeCustomY = ny;
+                    g_badgePosDirty = true;
                 }
                 if (g_badgePosDirty && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                     SaveConfig();
@@ -7010,6 +7715,7 @@ static void DrawOverlays() {
                 snap.statusToastCustomX = curX;
                 snap.statusToastCustomY = curY;
             }
+            g_cfgVersion.fetch_add(1, std::memory_order_release);
         }
 
         ImGuiWindowFlags toastFlags =
@@ -7027,31 +7733,33 @@ static void DrawOverlays() {
         if (ImGui::Begin("##TranquilityStatusToast", nullptr, toastFlags)) {
             const std::string statusText = BuildEnabledStatusText(snap, modEnabled);
             if (draggableNow) {
-                ImGui::Text("%s: %s  (Drag to move)", kModName, statusText.c_str());
+                ImGui::Text("%s: %s  (Drag to move)", displayModTitle, statusText.c_str());
             }
             else {
-                ImGui::Text("%s: %s", kModName, statusText.c_str());
+                ImGui::Text("%s: %s", displayModTitle, statusText.c_str());
             }
 
             if (draggableNow) {
                 const ImVec2 winPos = ImGui::GetWindowPos();
-                const int nx = static_cast<int>(ClampFloat(winPos.x, 0.0f, ClampFloat(io.DisplaySize.x - 40.0f, 0.0f, io.DisplaySize.x)));
-                const int ny = static_cast<int>(ClampFloat(winPos.y, 0.0f, ClampFloat(io.DisplaySize.y - 20.0f, 0.0f, io.DisplaySize.y)));
+                const float maxX = (std::max)(0.0f, io.DisplaySize.x - 40.0f);
+                const float maxY = (std::max)(0.0f, io.DisplaySize.y - 20.0f);
+                const int nx = static_cast<int>(std::clamp(winPos.x, 0.0f, maxX));
+                const int ny = static_cast<int>(std::clamp(winPos.y, 0.0f, maxY));
                 bool& dirtyRef = toastSharesBadgePos ? g_badgePosDirty : g_toastPosDirty;
-                if (std::fabs(static_cast<float>(nx - curX)) >= 1.0f ||
-                    std::fabs(static_cast<float>(ny - curY)) >= 1.0f) {
-                        {
-                            std::lock_guard<std::mutex> lock(g_cfgMutex);
-                            if (toastSharesBadgePos) {
-                                g_cfg.badgeCustomX = nx;
-                                g_cfg.badgeCustomY = ny;
-                            }
-                            else {
-                                g_cfg.statusToastCustomX = nx;
-                                g_cfg.statusToastCustomY = ny;
-                            }
+                if (nx != curX || ny != curY) {
+                    {
+                        std::lock_guard<std::mutex> lock(g_cfgMutex);
+                        if (toastSharesBadgePos) {
+                            g_cfg.badgeCustomX = nx;
+                            g_cfg.badgeCustomY = ny;
                         }
-                        dirtyRef = true;
+                        else {
+                            g_cfg.statusToastCustomX = nx;
+                            g_cfg.statusToastCustomY = ny;
+                        }
+                        g_cfgVersion.fetch_add(1, std::memory_order_release);
+                    }
+                    dirtyRef = true;
                 }
                 if (dirtyRef && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                     SaveConfig();
@@ -7086,23 +7794,8 @@ static void DrawOverlays() {
             const std::string heldMods = (target != static_cast<int>(RebindTarget::None))
                 ? FormatModifiers(GetCurrentModifiers()) : "";
 
-            if (target == static_cast<int>(RebindTarget::ToggleModKey)) {
-                std::string prompt = "Enable/Disable Mod: " + heldMods + "Press key... (ESC to cancel)";
-                ImGui::Button(prompt.c_str());
-            }
-            else {
-                std::string label = "Enable/Disable Mod Shortcut: " + FormatKeyBind(snap.toggleModBind) + " (Click to Rebind)";
-                if (ImGui::Button(label.c_str())) SetRebindTarget(RebindTarget::ToggleModKey);
-            }
-
-            if (target == static_cast<int>(RebindTarget::MenuKey)) {
-                std::string prompt = "Overlay Menu: " + heldMods + "Press key... (ESC to cancel)";
-                ImGui::Button(prompt.c_str());
-            }
-            else {
-                std::string label = "Overlay Menu Shortcut: " + FormatKeyBind(snap.menuBind) + " (Click to Rebind)";
-                if (ImGui::Button(label.c_str())) SetRebindTarget(RebindTarget::MenuKey);
-            }
+            DrawRebindButton("Enable/Disable Mod", RebindTarget::ToggleModKey, target, heldMods, FormatKeyBind(snap.toggleModBind), "(Click to Rebind)");
+            DrawRebindButton("Overlay Menu", RebindTarget::MenuKey, target, heldMods, FormatKeyBind(snap.menuBind), "(Click to Rebind)");
 
             ImGui::Separator();
 
@@ -7111,6 +7804,8 @@ static void DrawOverlays() {
                 {
                     std::lock_guard<std::mutex> lock(g_cfgMutex);
                     g_cfg.keybindsConfigured = true;
+                    SyncFastConfigAtomicsLocked();
+                    g_cfgVersion.fetch_add(1, std::memory_order_release);
                 }
                 SaveConfig();
                 g_firstTimeSetupOpen.store(false, std::memory_order_relaxed);
@@ -7121,6 +7816,8 @@ static void DrawOverlays() {
                 std::lock_guard<std::mutex> lock(g_cfgMutex);
                 g_cfg.toggleModBind = { VK_F7, MOD_NONE };
                 g_cfg.menuBind = { VK_F7, MOD_LCTRL };
+                SyncFastConfigAtomicsLocked();
+                g_cfgVersion.fetch_add(1, std::memory_order_release);
             }
         }
         ImGui::End();
@@ -7131,11 +7828,9 @@ static void DrawOverlays() {
 
     // 3b. New Update Available popup (non-forced, with changelog & restart reminder)
     if (updatePopupOpen) {
-        UpdateInfo updSnap{};
-        {
-            std::lock_guard<std::mutex> lock(g_updateMutex);
-            updSnap = g_updateInfo;
-        }
+        const UpdateInfo& updSnap = GetCachedUpdateInfo();
+        const bool workerBusy = g_updateWorkerRunning.load(std::memory_order_relaxed);
+        const bool installedInSession = g_updateInstalledInSession.load(std::memory_order_acquire);
 
         const int slot = AcquireUpdateSlot();
         const float offset = static_cast<float>(slot) * 40.0f;
@@ -7169,12 +7864,12 @@ static void DrawOverlays() {
             if (updSnap.state == UpdateState::Downloading) {
                 float frac = 0.0f;
                 if (updSnap.totalBytes > 0) {
-                    frac = ClampFloat(static_cast<float>(updSnap.bytesDownloaded) / static_cast<float>(updSnap.totalBytes), 0.0f, 1.0f);
+                    frac = std::clamp(static_cast<float>(updSnap.bytesDownloaded) / static_cast<float>(updSnap.totalBytes), 0.0f, 1.0f);
                 }
                 ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f));
                 ImGui::TextDisabled("%s", updSnap.statusMessage.c_str());
             }
-            else if (updSnap.state == UpdateState::Installed) {
+            else if (updSnap.state == UpdateState::Installed || installedInSession) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.95f, 0.45f, 1.0f));
                 ImGui::TextWrapped("Update installed (v%s). Restart Tekken 8 to apply the new version.", updSnap.latestVersion.c_str());
                 ImGui::PopStyleColor();
@@ -7193,12 +7888,14 @@ static void DrawOverlays() {
             }
             else if (updSnap.state == UpdateState::Error) {
                 ImGui::TextColored(ImVec4(1.0f, 0.38f, 0.38f, 1.0f), "Update failed: %s", updSnap.statusMessage.c_str());
+                ImGui::BeginDisabled(workerBusy);
                 if (ImGui::Button("Retry")) {
                     StartUpdateDownloadAsync();
                 }
+                ImGui::EndDisabled();
                 ImGui::SameLine();
-                if (ImGui::Button("Open Release Page") && !updSnap.releasePageUrl.empty()) {
-                    ShellExecuteA(nullptr, "open", updSnap.releasePageUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                if (ImGui::Button("Open Release Page") && IsHttpOrHttpsUrl(updSnap.releasePageUrl, kIsTestBuild)) {
+                    g_pendingShellUrl = updSnap.releasePageUrl;
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Close")) {
@@ -7207,9 +7904,11 @@ static void DrawOverlays() {
             }
             else {
                 ImGui::TextDisabled("Your settings will be preserved. The new version applies on next launch.");
+                ImGui::BeginDisabled(workerBusy || updSnap.downloadUrl.empty());
                 if (ImGui::Button("Update Now")) {
                     StartUpdateDownloadAsync();
                 }
+                ImGui::EndDisabled();
                 ImGui::SameLine();
                 if (ImGui::Button("Later")) {
                     popupKeepOpen = false;
@@ -7219,6 +7918,7 @@ static void DrawOverlays() {
                     {
                         std::lock_guard<std::mutex> lock(g_cfgMutex);
                         g_cfg.checkForUpdatesOnLaunch = false;
+                        g_cfgVersion.fetch_add(1, std::memory_order_release);
                     }
                     SaveConfig();
                     popupKeepOpen = false;
@@ -7240,9 +7940,16 @@ static void DrawOverlays() {
     if (menuOpen) {
         bool open = true;
         ImGui::SetNextWindowSize(ImVec2(430.0f, 0.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSizeConstraints(
+            ImVec2(430.0f, 120.0f),
+            ImVec2(640.0f, (std::max)(240.0f, io.DisplaySize.y - 40.0f))
+        );
         if (ImGui::Begin(displayModTitle, &open, ImGuiWindowFlags_AlwaysAutoResize)) {
             bool optionsChanged = false;
             bool configChanged = false;
+            bool resetShortcutsClicked = false;
+            bool resetBadgePosClicked = false;
+            bool resetToastPosClicked = false;
 
             static constexpr const char* kTargetLabels[] = {
                 "Left Player (P1)",
@@ -7282,7 +7989,7 @@ static void DrawOverlays() {
                     HelpMarker("Determines which player's name is hidden.");
 
                     if (ImGui::Button("Rescan Character Names") && resolverReady) {
-                        if (g_peGameThreadHits.load(std::memory_order_relaxed) == 0) {
+                        if (!g_peGameThreadSeen.load(std::memory_order_relaxed)) {
                             g_charScanUiState.store(static_cast<int>(CharScanUiState::HookInactive), std::memory_order_relaxed);
                             TriggerProcessEventRecoveryAsync();
                         }
@@ -7407,8 +8114,7 @@ static void DrawOverlays() {
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(60.0f);
                     if (ImGui::InputInt("##PanelOffsetInput", &snap.panelOffset, 0, 0)) {
-                        if (snap.panelOffset < 0) snap.panelOffset = 0;
-                        if (snap.panelOffset > 625) snap.panelOffset = 625;
+                        snap.panelOffset = std::clamp(snap.panelOffset, 0, 625);
                         optionsChanged = true;
                     }
 
@@ -7509,8 +8215,9 @@ static void DrawOverlays() {
                 if (snap.badgeAnchor == static_cast<int>(BadgeAnchor::Custom)) {
                     if (ImGui::Button("Reset Custom Badge Position")) {
                         snap.badgeCustomX = 12;
-                        snap.badgeCustomY = static_cast<int>(ClampFloat(io.DisplaySize.y - 52.0f, 12.0f, io.DisplaySize.y - 20.0f));
+                        snap.badgeCustomY = static_cast<int>(std::clamp(io.DisplaySize.y - 52.0f, 12.0f, (std::max)(12.0f, io.DisplaySize.y - 20.0f)));
                         g_applyBadgeCustomPosOnce = true;
+                        resetBadgePosClicked = true;
                         configChanged = true;
                     }
                 }
@@ -7541,8 +8248,9 @@ static void DrawOverlays() {
                 if (snap.statusToastAnchor == static_cast<int>(StatusToastAnchor::Custom)) {
                     if (ImGui::Button("Reset Custom Status Position")) {
                         snap.statusToastCustomX = 12;
-                        snap.statusToastCustomY = static_cast<int>(ClampFloat(io.DisplaySize.y - 92.0f, 12.0f, io.DisplaySize.y - 20.0f));
+                        snap.statusToastCustomY = static_cast<int>(std::clamp(io.DisplaySize.y - 92.0f, 12.0f, (std::max)(12.0f, io.DisplaySize.y - 20.0f)));
                         g_applyToastCustomPosOnce = true;
+                        resetToastPosClicked = true;
                         configChanged = true;
                     }
                 }
@@ -7556,38 +8264,20 @@ static void DrawOverlays() {
                 const std::string heldMods = (target != static_cast<int>(RebindTarget::None))
                     ? FormatModifiers(GetCurrentModifiers()) : "";
 
-                if (target == static_cast<int>(RebindTarget::ToggleModKey)) {
-                    std::string prompt = "Enable/Disable Mod: " + heldMods + "Press key... (ESC to cancel)";
-                    ImGui::Button(prompt.c_str());
-                }
-                else {
-                    std::string label = "Enable/Disable Mod Shortcut: " + FormatKeyBind(snap.toggleModBind) + " (Rebind)";
-                    if (ImGui::Button(label.c_str())) SetRebindTarget(RebindTarget::ToggleModKey);
-                }
-
-                if (target == static_cast<int>(RebindTarget::MenuKey)) {
-                    std::string prompt = "Overlay Menu: " + heldMods + "Press key... (ESC to cancel)";
-                    ImGui::Button(prompt.c_str());
-                }
-                else {
-                    std::string label = "Overlay Menu Shortcut: " + FormatKeyBind(snap.menuBind) + " (Rebind)";
-                    if (ImGui::Button(label.c_str())) SetRebindTarget(RebindTarget::MenuKey);
-                }
+                DrawRebindButton("Enable/Disable Mod", RebindTarget::ToggleModKey, target, heldMods, FormatKeyBind(snap.toggleModBind), "(Rebind)");
+                DrawRebindButton("Overlay Menu", RebindTarget::MenuKey, target, heldMods, FormatKeyBind(snap.menuBind), "(Rebind)");
 
                 if (ImGui::Button("Reset Shortcuts (F7 / L-Ctrl + F7)")) {
                     snap.toggleModBind = { VK_F7, MOD_NONE };
                     snap.menuBind = { VK_F7, MOD_LCTRL };
+                    resetShortcutsClicked = true;
                     configChanged = true;
                 }
             }
 
             // --- Collapsible Section 5: Updates ---
             if (ImGui::CollapsingHeader("Updates")) {
-                UpdateInfo updSnap{};
-                {
-                    std::lock_guard<std::mutex> lock(g_updateMutex);
-                    updSnap = g_updateInfo;
-                }
+                const UpdateInfo& updSnap = GetCachedUpdateInfo();
 
                 ImGui::TextDisabled("Current Version: v%s", kModVersion);
                 if (kIsTestBuild) {
@@ -7612,6 +8302,13 @@ static void DrawOverlays() {
                 }
                 ImGui::EndDisabled();
 
+                if (updSnap.state == UpdateState::Available && !updatePopupOpen) {
+                    ImGui::SameLine();
+                    if (ImGui::Button("View Update")) {
+                        g_updatePopupOpen.store(true, std::memory_order_relaxed);
+                    }
+                }
+
                 if (!updSnap.statusMessage.empty()) {
                     if (updSnap.state == UpdateState::Error) {
                         ImGui::TextColored(ImVec4(1.0f, 0.38f, 0.38f, 1.0f), "%s", updSnap.statusMessage.c_str());
@@ -7628,7 +8325,8 @@ static void DrawOverlays() {
             // --- Footer (Error state, Credits & Version) ---
             if (resolverDone && !resolverReady) {
                 ImGui::Separator();
-                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Error: %s", g_resolverStatus);
+                const std::string statusStr = GetResolverStatusCopy();
+                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Error: %s", statusStr.c_str());
             }
 
             ImGui::Separator();
@@ -7671,7 +8369,32 @@ static void DrawOverlays() {
             if (optionsChanged || configChanged) {
                 {
                     std::lock_guard<std::mutex> lock(g_cfgMutex);
+                    const KeyBind curToggleBind = g_cfg.toggleModBind;
+                    const KeyBind curMenuBind = g_cfg.menuBind;
+                    const bool curKeybindsConfigured = g_cfg.keybindsConfigured;
+                    const int curBadgeX = g_cfg.badgeCustomX;
+                    const int curBadgeY = g_cfg.badgeCustomY;
+                    const int curToastX = g_cfg.statusToastCustomX;
+                    const int curToastY = g_cfg.statusToastCustomY;
+                    const std::string curCustomUrl = g_cfg.customUpdateUrl;
+
                     g_cfg = snap;
+                    if (!resetShortcutsClicked) {
+                        g_cfg.toggleModBind = curToggleBind;
+                        g_cfg.menuBind = curMenuBind;
+                    }
+                    g_cfg.keybindsConfigured = curKeybindsConfigured;
+                    if (!resetBadgePosClicked) {
+                        g_cfg.badgeCustomX = curBadgeX;
+                        g_cfg.badgeCustomY = curBadgeY;
+                    }
+                    if (!resetToastPosClicked) {
+                        g_cfg.statusToastCustomX = curToastX;
+                        g_cfg.statusToastCustomY = curToastY;
+                    }
+                    g_cfg.customUpdateUrl = curCustomUrl;
+                    SyncFastConfigAtomicsLocked();
+                    SyncHideFlagsFast(g_cfg, modEnabled);
                 }
                 SaveConfig();
                 if (optionsChanged && modEnabled && resolverReady) {
@@ -7682,22 +8405,48 @@ static void DrawOverlays() {
         }
         ImGui::End();
 
-        if (!open) g_menuOpen.store(false, std::memory_order_relaxed);
+        if (!open) {
+            SetRebindTarget(RebindTarget::None);
+            g_menuOpen.store(false, std::memory_order_relaxed);
+        }
+    }
+}
+
+static void EnsureWndProcHooked(HWND hwnd) {
+    if (!hwnd || g_origWndProc.load(std::memory_order_acquire)) return;
+    WNDPROC curProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC));
+    if (curProc && curProc != hkWndProc) {
+        g_origWndProc.store(curProc, std::memory_order_release);
+        SetLastError(0);
+        WNDPROC prevProc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(hkWndProc))
+            );
+        if (prevProc == nullptr && GetLastError() != 0) {
+            // Subclassing failed; clear so a future Present can retry
+            g_origWndProc.store(nullptr, std::memory_order_release);
+            return;
+        }
+        if (prevProc && prevProc != hkWndProc) {
+            g_origWndProc.store(prevProc, std::memory_order_release);
+        }
     }
 }
 
 static bool InitImGuiDX12(IDXGISwapChain3* swapChain) {
-    if (!g_commandQueue) return false;
+    ID3D12Device* dev = g_device.load(std::memory_order_acquire);
+    ID3D12CommandQueue* queue = g_commandQueue.load(std::memory_order_acquire);
+    if (!dev || !queue || g_imguiInitTries >= 5) return false;
 
     DXGI_SWAP_CHAIN_DESC sd{};
-    if (FAILED(swapChain->GetDesc(&sd))) return false;
+    if (FAILED(swapChain->GetDesc(&sd)) || sd.BufferCount == 0 || !sd.OutputWindow) return false;
+
     HWND expectedHwnd = g_unrealHwnd.load(std::memory_order_relaxed);
     if (expectedHwnd && sd.OutputWindow != expectedHwnd) return false;
 
-    if (FAILED(swapChain->GetDevice(IID_PPV_ARGS(&g_device)))) return false;
+    ++g_imguiInitTries;
 
     g_hwnd = sd.OutputWindow;
-    if (g_hwnd) {
+    if (!g_peGameThreadSeen.load(std::memory_order_acquire)) {
         const DWORD hwndTid = GetWindowThreadProcessId(g_hwnd, nullptr);
         if (hwndTid != 0) {
             g_gameThreadId.store(hwndTid, std::memory_order_relaxed);
@@ -7708,28 +8457,48 @@ static bool InitImGuiDX12(IDXGISwapChain3* swapChain) {
     srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     srvDesc.NumDescriptors = 64;
     srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(g_device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&g_srvHeap)))) return false;
-    g_srvAllocator.Create(g_device, g_srvHeap, 64);
+    if (FAILED(dev->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&g_srvHeap))) || !g_srvHeap) {
+        CleanupPartialImGuiInit();
+        return false;
+    }
+    g_srvAllocator.Create(dev, g_srvHeap, 64);
 
-    CreateRenderTargets(swapChain);
-    if (g_frames.empty() || !g_frames[0].allocator) return false;
+    if (!CreateRenderTargets(swapChain) || g_frames.empty() || !g_frames[0].allocator) {
+        CleanupPartialImGuiInit();
+        return false;
+    }
 
-    if (FAILED(g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_frames[0].allocator, nullptr, IID_PPV_ARGS(&g_cmdList)))) {
+    if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_frames[0].allocator, nullptr, IID_PPV_ARGS(&g_cmdList))) || !g_cmdList) {
+        CleanupPartialImGuiInit();
         return false;
     }
     g_cmdList->Close();
 
-    if (FAILED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence)))) return false;
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence))) || !g_fence) {
+        CleanupPartialImGuiInit();
+        return false;
+    }
     g_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_fenceEvent) {
+        CleanupPartialImGuiInit();
+        return false;
+    }
 
+    std::lock_guard<std::recursive_mutex> imguiLock(g_imguiMutex);
+    IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::StyleColorsDark();
     ImGui::GetIO().IniFilename = nullptr;
-    ImGui_ImplWin32_Init(g_hwnd);
+
+    if (!ImGui_ImplWin32_Init(g_hwnd)) {
+        ImGui::DestroyContext();
+        CleanupPartialImGuiInit();
+        return false;
+    }
 
     ImGui_ImplDX12_InitInfo initInfo{};
-    initInfo.Device = g_device;
-    initInfo.CommandQueue = g_commandQueue;
+    initInfo.Device = dev;
+    initInfo.CommandQueue = queue;
     initInfo.NumFramesInFlight = static_cast<int>(sd.BufferCount);
     initInfo.RTVFormat = sd.BufferDesc.Format;
     initInfo.DSVFormat = DXGI_FORMAT_UNKNOWN;
@@ -7742,112 +8511,213 @@ static bool InitImGuiDX12(IDXGISwapChain3* swapChain) {
         static_cast<SrvHeapAllocator*>(info->UserData)->Free(cpu);
         };
 
-    if (!ImGui_ImplDX12_Init(&initInfo)) return false;
-
-    g_imguiReady.store(true, std::memory_order_release);
-
-    if (!g_origWndProc.load(std::memory_order_acquire) && g_hwnd) {
-        WNDPROC curProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(g_hwnd, GWLP_WNDPROC));
-        if (curProc && curProc != hkWndProc) {
-            g_origWndProc.store(curProc, std::memory_order_release);
-            WNDPROC prevProc = reinterpret_cast<WNDPROC>(
-                SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(hkWndProc))
-                );
-            if (prevProc && prevProc != hkWndProc) {
-                g_origWndProc.store(prevProc, std::memory_order_release);
-            }
-        }
+    if (!ImGui_ImplDX12_Init(&initInfo)) {
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        CleanupPartialImGuiInit();
+        return false;
     }
+
+    g_swapChain = swapChain;
+    g_rtvFormat = sd.BufferDesc.Format;
+    g_numFramesInFlight = sd.BufferCount;
+    g_reinitImGui = false;
+    g_imguiReady.store(true, std::memory_order_release);
     return true;
 }
 
 static void __stdcall hkExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12CommandList* const* lists) {
-    if (!g_commandQueue && queue) {
-        if (queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) g_commandQueue = queue;
+    ID3D12Device* dev = g_device.load(std::memory_order_acquire);
+    if (!g_commandQueue.load(std::memory_order_acquire) && dev && queue &&
+        queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        ID3D12Device* qDev = nullptr;
+        if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&qDev)))) {
+            bool sameDev = (qDev == dev);
+            if (!sameDev) {
+                IUnknown* unkA = nullptr;
+                IUnknown* unkB = nullptr;
+                if (SUCCEEDED(qDev->QueryInterface(IID_PPV_ARGS(&unkA))) &&
+                    SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&unkB)))) {
+                    sameDev = (unkA == unkB);
+                }
+                if (unkA) unkA->Release();
+                if (unkB) unkB->Release();
+            }
+            if (sameDev) {
+                ID3D12CommandQueue* expected = nullptr;
+                if (g_commandQueue.compare_exchange_strong(expected, queue, std::memory_order_release)) {
+                    queue->AddRef();
+                }
+            }
+            qDev->Release();
+        }
     }
     oExecuteCommandLists(queue, numLists, lists);
 }
 
 static HRESULT __stdcall hkResizeBuffers(IDXGISwapChain3* swapChain, UINT bufferCount, UINT width, UINT height, DXGI_FORMAT newFormat, UINT flags) {
-    std::lock_guard<std::mutex> lock(g_dxMutex);
-    if (g_imguiReady.load(std::memory_order_acquire)) {
-        WaitForGpuIdle();
-        ReleaseRenderTargets();
-        g_recreateTargets = true;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_dxMutex);
+        if (g_imguiReady.load(std::memory_order_acquire) && (!g_swapChain || swapChain == g_swapChain)) {
+            WaitForGpuIdle();
+            ReleaseRenderTargets();
+            g_recreateTargets = true;
+            if ((newFormat != DXGI_FORMAT_UNKNOWN && g_rtvFormat != DXGI_FORMAT_UNKNOWN && newFormat != g_rtvFormat) ||
+                (bufferCount != 0 && g_numFramesInFlight != 0 && bufferCount != g_numFramesInFlight)) {
+                g_reinitImGui = true;
+            }
+        }
     }
     return oResizeBuffers(swapChain, bufferCount, width, height, newFormat, flags);
 }
 
 static HRESULT __stdcall hkPresent(IDXGISwapChain3* swapChain, UINT syncInterval, UINT flags) {
-    {
-        std::lock_guard<std::mutex> lock(g_dxMutex);
-        if (!g_imguiReady.load(std::memory_order_acquire)) {
-            InitImGuiDX12(swapChain);
-        }
-        else if (g_recreateTargets) {
-            CreateRenderTargets(swapChain);
+    if ((flags & DXGI_PRESENT_TEST) != 0) {
+        return oPresent(swapChain, syncInterval, flags);
+    }
+    HWND hwndToHook = nullptr;
+    std::string urlToOpen;
+    if (!g_shuttingDown.load(std::memory_order_acquire)) {
+        std::lock_guard<std::recursive_mutex> lock(g_dxMutex);
+
+        bool targetSwapChain = (!g_swapChain || swapChain == g_swapChain);
+        if (!targetSwapChain && g_hwnd) {
+            DXGI_SWAP_CHAIN_DESC sd{};
+            if (SUCCEEDED(swapChain->GetDesc(&sd)) && sd.OutputWindow == g_hwnd) {
+                // Main swapchain was recreated on UnrealWindow (e.g. display mode / HDR switch)
+                WaitForGpuIdle();
+                ShutdownImGuiDX12();
+                g_imguiInitTries = 0;
+                targetSwapChain = true;
+            }
         }
 
-        if (g_imguiReady.load(std::memory_order_acquire) && g_commandQueue && !g_frames.empty()) {
-            const UINT idx = swapChain->GetCurrentBackBufferIndex();
-            if (idx < g_frames.size() && g_frames[idx].renderTarget) {
+        if (targetSwapChain) {
+            if (!g_device.load(std::memory_order_acquire)) {
+                DXGI_SWAP_CHAIN_DESC sd{};
+                HWND expectedHwnd = g_unrealHwnd.load(std::memory_order_relaxed);
+                if (SUCCEEDED(swapChain->GetDesc(&sd)) && (!expectedHwnd || sd.OutputWindow == expectedHwnd)) {
+                    ID3D12Device* dev = nullptr;
+                    if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&dev))) && dev) {
+                        ID3D12Device* expectedDev = nullptr;
+                        if (!g_device.compare_exchange_strong(expectedDev, dev, std::memory_order_release)) {
+                            dev->Release();
+                        }
+                    }
+                }
+            }
+
+            if (g_reinitImGui && g_imguiReady.load(std::memory_order_acquire)) {
+                WaitForGpuIdle();
+                ShutdownImGuiDX12();
+                g_imguiInitTries = 0;
+            }
+
+            if (!g_imguiReady.load(std::memory_order_acquire)) {
+                if (g_device.load(std::memory_order_acquire) && g_commandQueue.load(std::memory_order_acquire)) {
+                    InitImGuiDX12(swapChain);
+                }
+            }
+            else if (g_recreateTargets) {
+                CreateRenderTargets(swapChain);
+            }
+
+            if (g_imguiReady.load(std::memory_order_acquire) && g_hwnd && !g_origWndProc.load(std::memory_order_acquire)) {
+                hwndToHook = g_hwnd;
+            }
+
+            ID3D12CommandQueue* queue = g_commandQueue.load(std::memory_order_acquire);
+            if (g_imguiReady.load(std::memory_order_acquire) && queue && !g_frames.empty() && g_cmdList && g_fence && g_fenceEvent) {
                 const bool uiIdle =
                     !g_menuOpen.load(std::memory_order_relaxed) &&
                     !g_firstTimeSetupOpen.load(std::memory_order_relaxed) &&
                     !g_updatePopupOpen.load(std::memory_order_relaxed) &&
                     !g_wasMenuOpen &&
+                    !g_wasSetupOpen &&
+                    !g_wasUpdatePopupOpen &&
                     !g_toastActive &&
                     (g_badgeExpired || !g_showStartupBadgeFast.load(std::memory_order_relaxed)) &&
                     (g_statusToastSeq.load(std::memory_order_acquire) == g_lastHandledToastSeq);
 
                 if (!uiIdle) {
-                    ImGui_ImplDX12_NewFrame();
-                    ImGui_ImplWin32_NewFrame();
-                    ImGui::NewFrame();
-
-                    DrawOverlays();
-
-                    ImGui::Render();
-
-                    ImDrawData* drawData = ImGui::GetDrawData();
-                    if (drawData && drawData->CmdListsCount > 0) {
+                    const UINT idx = swapChain->GetCurrentBackBufferIndex();
+                    if (idx < g_frames.size() && g_frames[idx].renderTarget && g_frames[idx].allocator) {
                         FrameContext& ctx = g_frames[idx];
-                        if (ctx.fenceValue != 0 && g_fence->GetCompletedValue() < ctx.fenceValue) {
-                            g_fence->SetEventOnCompletion(ctx.fenceValue, g_fenceEvent);
-                            WaitForSingleObject(g_fenceEvent, INFINITE);
+                        // Wait on GPU fence BEFORE taking g_imguiMutex so hkWndProc never stalls on GPU waits
+                        const UINT64 completedBefore = g_fence->GetCompletedValue();
+                        if (completedBefore != UINT64_MAX && ctx.fenceValue != 0 && completedBefore < ctx.fenceValue) {
+                            if (SUCCEEDED(g_fence->SetEventOnCompletion(ctx.fenceValue, g_fenceEvent))) {
+                                WaitForSingleObject(g_fenceEvent, 2000);
+                            }
                         }
 
-                        ctx.allocator->Reset();
-                        g_cmdList->Reset(ctx.allocator, nullptr);
+                        const UINT64 completedAfter = g_fence->GetCompletedValue();
+                        const bool gpuReady = (completedAfter != UINT64_MAX) &&
+                            (ctx.fenceValue == 0 || completedAfter >= ctx.fenceValue);
 
-                        D3D12_RESOURCE_BARRIER barrier{};
-                        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                        barrier.Transition.pResource = ctx.renderTarget;
-                        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-                        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                        g_cmdList->ResourceBarrier(1, &barrier);
+                        bool submitted = false;
+                        {
+                            std::lock_guard<std::recursive_mutex> imguiLock(g_imguiMutex);
+                            ImGui_ImplDX12_NewFrame();
+                            ImGui_ImplWin32_NewFrame();
+                            ImGui::NewFrame();
 
-                        g_cmdList->OMSetRenderTargets(1, &ctx.rtvHandle, FALSE, nullptr);
-                        ID3D12DescriptorHeap* heaps[] = { g_srvHeap };
-                        g_cmdList->SetDescriptorHeaps(1, heaps);
+                            DrawOverlays();
 
-                        ImGui_ImplDX12_RenderDrawData(drawData, g_cmdList);
+                            ImGui::Render();
+                            ImDrawData* drawData = ImGui::GetDrawData();
 
-                        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-                        g_cmdList->ResourceBarrier(1, &barrier);
-                        g_cmdList->Close();
+                            if (!g_pendingShellUrl.empty()) {
+                                urlToOpen.swap(g_pendingShellUrl);
+                            }
 
-                        ID3D12CommandList* cmdLists[] = { g_cmdList };
-                        oExecuteCommandLists(g_commandQueue, 1, cmdLists);
+                            if (gpuReady && drawData && drawData->CmdListsCount > 0 &&
+                                SUCCEEDED(ctx.allocator->Reset()) &&
+                                SUCCEEDED(g_cmdList->Reset(ctx.allocator, nullptr))) {
+                                D3D12_RESOURCE_BARRIER barrier{};
+                                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                barrier.Transition.pResource = ctx.renderTarget;
+                                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                                g_cmdList->ResourceBarrier(1, &barrier);
 
-                        ctx.fenceValue = ++g_fenceValue;
-                        g_commandQueue->Signal(g_fence, ctx.fenceValue);
+                                g_cmdList->OMSetRenderTargets(1, &ctx.rtvHandle, FALSE, nullptr);
+                                ID3D12DescriptorHeap* heaps[] = { g_srvHeap };
+                                g_cmdList->SetDescriptorHeaps(1, heaps);
+
+                                ImGui_ImplDX12_RenderDrawData(drawData, g_cmdList);
+
+                                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                                g_cmdList->ResourceBarrier(1, &barrier);
+                                if (SUCCEEDED(g_cmdList->Close())) {
+                                    submitted = true;
+                                }
+                            }
+                        }
+
+                        if (submitted) {
+                            ID3D12CommandList* cmdLists[] = { g_cmdList };
+                            if (oExecuteCommandLists) oExecuteCommandLists(queue, 1, cmdLists);
+                            else queue->ExecuteCommandLists(1, cmdLists);
+
+                            const UINT64 sig = ++g_fenceValue;
+                            if (SUCCEEDED(queue->Signal(g_fence, sig))) {
+                                ctx.fenceValue = sig;
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (hwndToHook) {
+        EnsureWndProcHooked(hwndToHook);
+    }
+    if (!urlToOpen.empty()) {
+        OpenUrlAsync(urlToOpen);
     }
 
     return oPresent(swapChain, syncInterval, flags);
@@ -7862,12 +8732,16 @@ static HANDLE OpenHookInitMutex() {
     return CreateMutexW(nullptr, FALSE, name);
 }
 
-static DWORD WINAPI RecoverProcessEventHookThread(LPVOID) {
+static void RunProcessEventRecoverySync() {
+    if (g_peRecoverRunning.exchange(true, std::memory_order_acq_rel)) return;
+
     HWND liveHwnd = nullptr;
     DWORD liveTid = 0;
     if (FindGameWindowAndThread(&liveHwnd, &liveTid)) {
         g_unrealHwnd.store(liveHwnd, std::memory_order_relaxed);
-        g_gameThreadId.store(liveTid, std::memory_order_relaxed);
+        if (!g_peGameThreadSeen.load(std::memory_order_acquire)) {
+            g_gameThreadId.store(liveTid, std::memory_order_relaxed);
+        }
     }
     else {
         liveHwnd = g_unrealHwnd.load(std::memory_order_relaxed);
@@ -7875,41 +8749,77 @@ static DWORD WINAPI RecoverProcessEventHookThread(LPVOID) {
 
     void* peAddr = g_peHookAddr.load(std::memory_order_acquire);
     if (!peAddr) {
-        TryResolveUnrealRuntimeSEH(&peAddr);
-        if (peAddr) g_peHookAddr.store(peAddr, std::memory_order_release);
+        if (TryResolveUnrealRuntimeSEH(&peAddr) && peAddr) {
+            g_peHookAddr.store(peAddr, std::memory_order_release);
+        }
     }
-
+    bool attachedOk = false;
     if (liveHwnd && peAddr) {
         HANDLE hInitMutex = OpenHookInitMutex();
         if (g_peIsHost.load(std::memory_order_acquire)) {
-            if (hInitMutex) WaitForSingleObject(hInitMutex, INFINITE);
-            MH_EnableHook(peAddr);
-            if (hInitMutex) ReleaseMutex(hInitMutex);
+            bool locked = false;
+            if (hInitMutex) {
+                const DWORD w = WaitForSingleObject(hInitMutex, 15000);
+                locked = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+            }
+            MH_STATUS enSt = MH_EnableHook(peAddr);
+            if (enSt == MH_OK || enSt == MH_ERROR_ENABLED) {
+                attachedOk = true;
+            }
+            else if (g_peBus) {
+                ProcessEventFn newOrig = nullptr;
+                MH_STATUS crSt = MH_CreateHook(
+                    peAddr,
+                    reinterpret_cast<void*>(&SharedProcessEventDispatch),
+                    reinterpret_cast<void**>(&newOrig)
+                );
+                if (crSt == MH_OK) {
+                    if (newOrig) g_peBus->originalProcessEvent = newOrig;
+                    if (MH_EnableHook(peAddr) == MH_OK) {
+                        attachedOk = true;
+                    }
+                    else {
+                        MH_RemoveHook(peAddr);
+                    }
+                }
+            }
+            if (locked) ReleaseMutex(hInitMutex);
         }
         else {
             bool isHost = false;
             MH_STATUS st = MH_OK;
             if (AttachToSharedProcessEventBus(liveHwnd, peAddr, hInitMutex, &OnTranquilityProcessEvent, &isHost, &st)) {
                 if (isHost) g_peIsHost.store(true, std::memory_order_release);
+                attachedOk = true;
             }
         }
         if (hInitMutex) CloseHandle(hInitMutex);
     }
 
+    if (attachedOk) {
+        g_resolverReady.store(true, std::memory_order_release);
+        if (g_charScanUiState.load(std::memory_order_relaxed) == static_cast<int>(CharScanUiState::HookInactive)) {
+            g_charScanUiState.store(static_cast<int>(CharScanUiState::Scanning), std::memory_order_relaxed);
+        }
+    }
+    g_urgentHideSweep.store(true, std::memory_order_release);
     g_applyRequested.store(true, std::memory_order_release);
     g_peRecoverRunning.store(false, std::memory_order_release);
+}
+
+static DWORD WINAPI RecoverProcessEventHookThread(LPVOID) {
+    RunProcessEventRecoverySync();
     return 0;
 }
 
 static void TriggerProcessEventRecoveryAsync() {
-    if (g_peRecoverRunning.exchange(true, std::memory_order_acq_rel)) return;
+    if (g_peRecoverRunning.load(std::memory_order_acquire)) return;
     HANDLE t = CreateThread(nullptr, 0, RecoverProcessEventHookThread, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
-    else g_peRecoverRunning.store(false, std::memory_order_release);
 }
 
-static DWORD WINAPI MainThread(HMODULE hModule) {
-    g_hModule = hModule;
+static DWORD WINAPI MainThread(LPVOID param) {
+    HMODULE hModule = static_cast<HMODULE>(param);
     InitIniPath(hModule);
     LoadConfig();
     CleanupStaleUpdateFilesOnLaunch();
@@ -7924,19 +8834,19 @@ static DWORD WINAPI MainThread(HMODULE hModule) {
 
     HWND gameHwnd = nullptr;
     DWORD gameTid = 0;
-    while (!FindGameWindowAndThread(&gameHwnd, &gameTid)) {
+    while (!g_shuttingDown.load(std::memory_order_acquire) && !FindGameWindowAndThread(&gameHwnd, &gameTid)) {
         Sleep(200);
     }
+    if (g_shuttingDown.load(std::memory_order_acquire)) return 0;
     g_unrealHwnd.store(gameHwnd, std::memory_order_relaxed);
     g_gameThreadId.store(gameTid, std::memory_order_relaxed);
-
     {
         std::lock_guard<std::mutex> lock(g_cfgMutex);
         PublishSharedTranqFlags(g_cfg, g_modEnabled.load(std::memory_order_relaxed));
     }
 
-    // Wait until UnrealWindow is visible with a real client area (prevents transient boot-window binding)
-    for (int wait = 0; wait < 150; ++wait) {
+    // Wait until UnrealWindow is visible with a real client area (avoids early-boot DX12 hook races)
+    for (int wait = 0; wait < 150 && !g_shuttingDown.load(std::memory_order_acquire); ++wait) {
         RECT rc{};
         if (IsWindowVisible(gameHwnd) && GetClientRect(gameHwnd, &rc) &&
             (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0) {
@@ -7944,39 +8854,67 @@ static DWORD WINAPI MainThread(HMODULE hModule) {
         }
         Sleep(100);
     }
+    if (g_shuttingDown.load(std::memory_order_acquire)) return 0;
     if (FindGameWindowAndThread(&gameHwnd, &gameTid)) {
         g_unrealHwnd.store(gameHwnd, std::memory_order_relaxed);
         g_gameThreadId.store(gameTid, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        PublishSharedTranqFlags(g_cfg, g_modEnabled.load(std::memory_order_relaxed));
     }
+
+    // Wait for UE5 GObjects/FNamePool readiness before creating dummy DX12 objects or installing hooks
+    void* peAddr = nullptr;
+    for (int attempt = 0; attempt < 120 && !g_shuttingDown.load(std::memory_order_acquire); ++attempt) {
+        if (TryResolveUnrealRuntimeSEH(&peAddr)) break;
+        Sleep(250);
+    }
+    if (g_shuttingDown.load(std::memory_order_acquire)) return 0;
+
+    // Brief settle window so any early-boot third-party DX12 overlay finishes hooking before kiero::init runs
+    Sleep(1500);
 
     HANDLE hInitMutex = OpenHookInitMutex();
 
     bool dxHooked = false;
-    while (!dxHooked) {
-        if (hInitMutex) WaitForSingleObject(hInitMutex, INFINITE);
+    for (int attempt = 0; attempt < 30 && !dxHooked && !g_shuttingDown.load(std::memory_order_acquire); ++attempt) {
+        bool locked = false;
+        if (hInitMutex) {
+            const DWORD w = WaitForSingleObject(hInitMutex, 15000);
+            locked = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+        }
         if (kiero::init(kiero::RenderType::D3D12) == kiero::Status::Success) {
             auto* methods = kiero::getMethodsTable();
-            void* execAddr = reinterpret_cast<void*>(methods[54]);
-            void* presentAddr = reinterpret_cast<void*>(methods[140]);
-            void* resizeAddr = reinterpret_cast<void*>(methods[145]);
+            if (methods) {
+                void* execAddr = reinterpret_cast<void*>(methods[54]);
+                void* presentAddr = reinterpret_cast<void*>(methods[140]);
+                void* resizeAddr = reinterpret_cast<void*>(methods[145]);
 
-            if (MH_CreateHook(execAddr, &hkExecuteCommandLists, reinterpret_cast<void**>(&oExecuteCommandLists)) == MH_OK) MH_EnableHook(execAddr);
-            if (MH_CreateHook(presentAddr, &hkPresent, reinterpret_cast<void**>(&oPresent)) == MH_OK) MH_EnableHook(presentAddr);
-            if (MH_CreateHook(resizeAddr, &hkResizeBuffers, reinterpret_cast<void**>(&oResizeBuffers)) == MH_OK) MH_EnableHook(resizeAddr);
+                auto hookDx = [](void* target, void* detour, void** orig) {
+                    if (!target) return;
+                    MH_STATUS st = MH_CreateHook(target, detour, orig);
+                    if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) return;
+                    MH_STATUS en = MH_EnableHook(target);
+                    if (en != MH_OK && en != MH_ERROR_ENABLED && st == MH_OK) {
+                        MH_RemoveHook(target);
+                    }
+                    };
+
+                hookDx(execAddr, reinterpret_cast<void*>(&hkExecuteCommandLists), reinterpret_cast<void**>(&oExecuteCommandLists));
+                hookDx(presentAddr, reinterpret_cast<void*>(&hkPresent), reinterpret_cast<void**>(&oPresent));
+                hookDx(resizeAddr, reinterpret_cast<void*>(&hkResizeBuffers), reinterpret_cast<void**>(&oResizeBuffers));
+            }
             dxHooked = true;
         }
-        if (hInitMutex) ReleaseMutex(hInitMutex);
+        if (locked) ReleaseMutex(hInitMutex);
         if (!dxHooked) Sleep(500);
     }
-
-    for (int wait = 0; wait < 100 && !g_imguiReady.load(std::memory_order_acquire); ++wait) {
-        Sleep(100);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        if (hInitMutex) CloseHandle(hInitMutex);
+        return 0;
     }
 
-    void* peAddr = nullptr;
-    for (int attempt = 0; attempt < 120; ++attempt) {
-        if (TryResolveUnrealRuntimeSEH(&peAddr)) break;
-        Sleep(250);
+    for (int wait = 0; wait < 100 && !g_imguiReady.load(std::memory_order_acquire) && !g_shuttingDown.load(std::memory_order_acquire); ++wait) {
+        Sleep(100);
     }
 
     if (peAddr) {
@@ -7986,21 +8924,25 @@ static DWORD WINAPI MainThread(HMODULE hModule) {
             g_peHookAddr.store(peAddr, std::memory_order_release);
             g_peIsHost.store(isHost, std::memory_order_release);
             g_resolverReady.store(true, std::memory_order_release);
+            char statusBuf[256]{};
             std::snprintf(
-                g_resolverStatus,
-                sizeof(g_resolverStatus),
+                statusBuf,
+                sizeof(statusBuf),
                 "OK (GObjects:%s | Names:%s | PE:%s)",
                 g_gobjectsMatchedStatic ? "Static" : "AutoScan",
                 g_namePool ? "FNamePool" : "SDK",
                 isHost ? "SharedHost" : "SharedClient"
             );
+            SetResolverStatus(statusBuf);
             if (g_modEnabled.load(std::memory_order_relaxed)) {
                 g_applyRequested.store(true, std::memory_order_release);
             }
         }
         else {
-            std::snprintf(g_resolverStatus, sizeof(g_resolverStatus),
+            char statusBuf[256]{};
+            std::snprintf(statusBuf, sizeof(statusBuf),
                 "Failed: PE Bus (%s)", MH_StatusToString(st));
+            SetResolverStatus(statusBuf);
         }
     }
 
@@ -8013,15 +8955,15 @@ static DWORD WINAPI MainThread(HMODULE hModule) {
         std::lock_guard<std::mutex> lock(g_cfgMutex);
         checkUpdatesOnLaunch = g_cfg.checkForUpdatesOnLaunch;
     }
-    if (checkUpdatesOnLaunch) {
+    if (checkUpdatesOnLaunch && !g_shuttingDown.load(std::memory_order_acquire)) {
         StartUpdateCheckAsync(false);
     }
 
     // Self-healing watchdog: if ProcessEvent never fired within 4s of attaching, re-sync HWND/TID & hook
-    if (g_resolverReady.load(std::memory_order_acquire)) {
+    if (g_resolverReady.load(std::memory_order_acquire) && !g_shuttingDown.load(std::memory_order_acquire)) {
         Sleep(4000);
-        if (g_peGameThreadHits.load(std::memory_order_relaxed) == 0) {
-            TriggerProcessEventRecoveryAsync();
+        if (!g_shuttingDown.load(std::memory_order_acquire) && !g_peGameThreadSeen.load(std::memory_order_acquire)) {
+            RunProcessEventRecoverySync();
         }
     }
     return 0;
@@ -8030,8 +8972,12 @@ static DWORD WINAPI MainThread(HMODULE hModule) {
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
-        HANDLE thread = CreateThread(nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(MainThread), hModule, 0, nullptr);
+        HANDLE thread = CreateThread(nullptr, 0, &MainThread, hModule, 0, nullptr);
         if (thread) CloseHandle(thread);
+    }
+    else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        g_shuttingDown.store(true, std::memory_order_release);
+        if (g_configSaveEvent) SetEvent(g_configSaveEvent);
     }
     return TRUE;
 }
