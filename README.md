@@ -169,6 +169,7 @@ Place the following libraries in your project's include/library paths:
 
 * [**Tekken 8 Custom Player Title (ASI)**](https://github.com/corkgp/TK8-CustomTitle-ASI) — Customize P1 and P2 player titles in real time with up to 32 saved presets.
 * [**Tekken 8 HUD Disabler (ASI)**](https://github.com/corkgp/TK8-HudDisabler-ASI) — Hide or toggle individual Battle HUD, Replay, Loading Screen, Character Select, and Post-Match UI elements and announcer lines.
+* [**Tekken 8 Welcome Announcer (ASI)**](https://github.com/corkgp/TK8-WelcomeAnnouncer-ASI) — Restores and plays the unused "Welcome to the King of Iron Fist Tournament" announcer voicelines on the Character Select screen.
 
 ## Credits
 
