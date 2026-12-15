@@ -39,7 +39,7 @@
 // ------------------------- Mod Metadata -------------------------
 
 static constexpr const char* kModName = "Tranquility";
-static constexpr const char* kModVersion = "1.1.1"; // Update this for each release
+static constexpr const char* kModVersion = "1.2.0"; // Update this for each release
 static constexpr bool kIsTestBuild = false;         // Set to true for internal test builds, false for public release
 static constexpr const char* kDefaultUpdateApiUrl = "https://api.github.com/repos/corkgp/TK8-Tranquility-ASI/releases/latest";
 static constexpr const char* kDefaultReleasePageUrl = "https://github.com/corkgp/TK8-Tranquility-ASI/releases/latest";
@@ -306,8 +306,12 @@ enum HideFastFlags : uint32_t {
     HF_SessionListRank = 1u << 20,
     HF_TopStatsL = 1u << 21,
     HF_TopStatsR = 1u << 22,
-    HF_RankPrompts = 1u << 23
+    HF_RankPrompts = 1u << 23,
+    HF_CharSelectRank = 1u << 24
 };
+
+static constexpr uint32_t HF_MenuRankMask =
+HF_MainMenuRank | HF_PlayerMatchRank | HF_SessionListRank | HF_CharSelectRank;
 
 static std::atomic<uint32_t> g_hideFlagsFast{ HF_None };
 static std::atomic<int> g_panelOffsetFast{ kDefaultPanelOffset };
@@ -326,6 +330,7 @@ static void SyncHideFlagsFast(const TranquilityConfig& cfg, bool enabled) {
         if (cfg.hidePlayerRanks && cfg.hideMainMenuRank)                             flags |= HF_MainMenuRank;
         if (cfg.hidePlayerRanks && cfg.hidePlayerMatchRank)                          flags |= HF_PlayerMatchRank;
         if (cfg.hidePlayerRanks && cfg.hideSessionListRank)                          flags |= HF_SessionListRank;
+        if (cfg.hidePlayerRanks)                                                     flags |= HF_CharSelectRank;
         if (cfg.hideRankChanceHud && (cfg.targetRankChanceHud == 1 || cfg.targetRankChanceHud == 3)) flags |= HF_RankChanceL;
         if (cfg.hideRankChanceHud && (cfg.targetRankChanceHud == 2 || cfg.targetRankChanceHud == 3)) flags |= HF_RankChanceR;
         if (cfg.hidePlayerPanels && (cfg.targetPanel == 1 || cfg.targetPanel == 3))  flags |= HF_PanelL;
@@ -1872,6 +1877,7 @@ static SDK::UClass* g_mainMenuClass = nullptr;
 static SDK::UClass* g_playerMatchRoomClass = nullptr;
 static SDK::UClass* g_playerMatchListClass = nullptr;
 static SDK::UClass* g_sessionListClass = nullptr;
+static SDK::UClass* g_charSelectClass = nullptr;
 static SDK::UFunction* g_dialogIsPlayAnimInFunc = nullptr;
 static SDK::UFunction* g_dialogInvokeDecideFunc = nullptr;
 static SDK::UFunction* g_resultNewSetPlayerNameFunc = nullptr;
@@ -1916,6 +1922,7 @@ static std::atomic<uint32_t> g_pmSetBattleGroupNameIdx{ 0 };
 static std::atomic<uint32_t> g_pmListShowNameIdx{ 0 };
 static std::atomic<uint32_t> g_sessionListSetDatasNameIdx{ 0 };
 static std::atomic<uint32_t> g_onListItemObjectSetNameIdx{ 0 };
+static std::atomic<uint32_t> g_charSelectSetCurrentRankNameIdx{ 0 };
 static bool g_nameIdsInitialized = false;
 
 enum WidgetNameTag : uint8_t {
@@ -2375,6 +2382,7 @@ static void EnsureCachedNameIds() {
     g_pmListShowNameIdx.store(resolveIdx(L"Show"), std::memory_order_relaxed);
     g_sessionListSetDatasNameIdx.store(resolveIdx(L"SetSessionListDatas"), std::memory_order_relaxed);
     g_onListItemObjectSetNameIdx.store(resolveIdx(L"OnListItemObjectSet"), std::memory_order_relaxed);
+    g_charSelectSetCurrentRankNameIdx.store(resolveIdx(L"OnSetCurrentRank"), std::memory_order_relaxed);
 
     std::memset(g_widgetNameTable, 0, sizeof(g_widgetNameTable));
     InsertWidgetNameId(resolveIdx(L"WINS_L"), WT_WinsL);
@@ -2431,6 +2439,7 @@ static inline bool IsPlayerMatchSetBattleGroupFunc(const SDK::UFunction* fn) { r
 static inline bool IsPlayerMatchListShowFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_pmListShowNameIdx); }
 static inline bool IsSessionListSetDatasFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_sessionListSetDatasNameIdx); }
 static inline bool IsOnListItemObjectSetFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_onListItemObjectSetNameIdx); }
+static inline bool IsCharSelectSetCurrentRankFunc(const SDK::UFunction* fn) { return IsCachedFuncName(fn, g_charSelectSetCurrentRankNameIdx); }
 
 static inline bool IsOnlineIdSetterFunc(const SDK::UFunction* fn) {
     if (!fn) return false;
@@ -2472,7 +2481,7 @@ static bool HasMissingRuntimeRefs() {
         !g_polarisKeyOnFromActorFunc || !g_polarisKeyOnFromAkCompFunc ||
         !g_resultNewSetPlayerNameFunc || !g_resultNewSetIsGhostFunc ||
         !g_mainMenuClass || !g_playerMatchRoomClass ||
-        !g_playerMatchListClass || !g_sessionListClass;
+        !g_playerMatchListClass || !g_sessionListClass || !g_charSelectClass;
 }
 
 static ULONGLONG g_lastRuntimeRefRetryTick = 0;
@@ -2503,6 +2512,7 @@ static void RefreshMissingRuntimeRefs() {
             else if (!g_playerMatchRoomClass && ObjNameEquals(obj, "PolarisUMGPlayerMatchSessionRoom")) g_playerMatchRoomClass = static_cast<SDK::UClass*>(obj);
             else if (!g_playerMatchListClass && ObjNameEquals(obj, "PolarisUMGPlayerMatchPlayerList")) g_playerMatchListClass = static_cast<SDK::UClass*>(obj);
             else if (!g_sessionListClass && ObjNameEquals(obj, "PolarisUMGSessionList")) g_sessionListClass = static_cast<SDK::UClass*>(obj);
+            else if (!g_charSelectClass && ObjNameEquals(obj, "PolarisUMGCharSelect")) g_charSelectClass = static_cast<SDK::UClass*>(obj);
             else if (!g_akAudioEventClass && ObjNameEquals(obj, "AkAudioEvent")) g_akAudioEventClass = static_cast<SDK::UClass*>(obj);
             else if (!g_widgetAnimClass && ObjNameEquals(obj, "WidgetAnimation")) g_widgetAnimClass = static_cast<SDK::UClass*>(obj);
         }
@@ -2706,6 +2716,7 @@ static bool ResolveUnrealRuntime(void** outProcessEventAddr) {
     g_playerMatchRoomClass = nullptr;
     g_playerMatchListClass = nullptr;
     g_sessionListClass = nullptr;
+    g_charSelectClass = nullptr;
     g_dialogIsPlayAnimInFunc = nullptr;
     g_dialogInvokeDecideFunc = nullptr;
     g_resultNewSetPlayerNameFunc = nullptr;
@@ -4170,7 +4181,7 @@ static void EnforceCachedBattleHidesFast() {
         }
     }
 
-    if ((hf & (HF_MainMenuRank | HF_PlayerMatchRank | HF_SessionListRank)) != 0 && !g_cachedMenuRankHides.empty()) {
+    if ((hf & HF_MenuRankMask) != 0 && !g_cachedMenuRankHides.empty()) {
         for (auto it = g_cachedMenuRankHides.begin(); it != g_cachedMenuRankHides.end(); ) {
             if (!IsCachedRefLive(it->second.ref)) {
                 g_menuRankSavedVis.erase(it->first);
@@ -4735,7 +4746,8 @@ enum ScreenClassTag : uint8_t {
     SC_MainMenu,
     SC_PlayerMatchRoom,
     SC_PlayerMatchList,
-    SC_SessionList
+    SC_SessionList,
+    SC_CharSelect
 };
 
 struct ScreenClassSlot {
@@ -4756,6 +4768,7 @@ static inline uint8_t ClassifyScreenClass(SDK::UObject* obj) {
     if (ObjNameStartsWith(cls, "WBP_UI_")) {
         if (ObjNameStartsWith(cls, "WBP_UI_HUD_Player")) tag = SC_HudPlayer;
         else if (ObjNameEquals(cls, "WBP_UI_HUD_S2_C") || ObjNameEquals(cls, "WBP_UI_HUD_C")) tag = SC_HudRoot;
+        else if (ObjNameEquals(cls, "WBP_UI_CharSelect_C")) tag = SC_CharSelect;
         else if (g_battleResultRankClass && obj->IsA(g_battleResultRankClass)) tag = SC_BattleResultRank;
         else if (g_battleResultClass && obj->IsA(g_battleResultClass)) tag = SC_BattleResult;
         else if (g_appearStageClass && obj->IsA(g_appearStageClass)) tag = SC_AppearStage;
@@ -4767,6 +4780,7 @@ static inline uint8_t ClassifyScreenClass(SDK::UObject* obj) {
         else if (g_playerMatchRoomClass && obj->IsA(g_playerMatchRoomClass)) tag = SC_PlayerMatchRoom;
         else if (g_playerMatchListClass && obj->IsA(g_playerMatchListClass)) tag = SC_PlayerMatchList;
         else if (g_sessionListClass && obj->IsA(g_sessionListClass)) tag = SC_SessionList;
+        else if (g_charSelectClass && obj->IsA(g_charSelectClass)) tag = SC_CharSelect;
     }
     g_screenClassCache[slot].cls = cls;
     g_screenClassCache[slot].tag = tag;
@@ -4782,6 +4796,7 @@ static uint32_t FindMenuRankScreenFlagFast(const SDK::UObject* obj) {
             if (sc == SC_MainMenu) return HF_MainMenuRank;
             if (sc == SC_PlayerMatchRoom || sc == SC_PlayerMatchList) return HF_PlayerMatchRank;
             if (sc == SC_SessionList) return HF_SessionListRank;
+            if (sc == SC_CharSelect) return HF_CharSelectRank;
         }
         cur = cur->Outer;
     }
@@ -4957,6 +4972,7 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
     const bool hideMainMenuRank = enabled && cfg.hidePlayerRanks && cfg.hideMainMenuRank;
     const bool hidePlayerMatchRank = enabled && cfg.hidePlayerRanks && cfg.hidePlayerMatchRank;
     const bool hideSessionListRank = enabled && cfg.hidePlayerRanks && cfg.hideSessionListRank;
+    const bool hideCharSelectRank = enabled && cfg.hidePlayerRanks;
     const bool hideRankChanceL = enabled && cfg.hideRankChanceHud && (cfg.targetRankChanceHud == 1 || cfg.targetRankChanceHud == 3);
     const bool hideRankChanceR = enabled && cfg.hideRankChanceHud && (cfg.targetRankChanceHud == 2 || cfg.targetRankChanceHud == 3);
     const bool hidePanelL = enabled && cfg.hidePlayerPanels && (cfg.targetPanel == 1 || cfg.targetPanel == 3);
@@ -4990,6 +5006,7 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
         (hideMainMenuRank ? HF_MainMenuRank : 0u) |
         (hidePlayerMatchRank ? HF_PlayerMatchRank : 0u) |
         (hideSessionListRank ? HF_SessionListRank : 0u) |
+        (hideCharSelectRank ? HF_CharSelectRank : 0u) |
         (hideRankChanceL ? HF_RankChanceL : 0u) | (hideRankChanceR ? HF_RankChanceR : 0u) |
         (hidePanelL ? HF_PanelL : 0u) | (hidePanelR ? HF_PanelR : 0u) |
         (wantHideNameSide[0] ? HF_HideNameL : 0u) | (wantHideNameSide[1] ? HF_HideNameR : 0u) |
@@ -5013,6 +5030,7 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
     const bool restoreMainMenuRank = !hideOnlyPass && !hideMainMenuRank && (((everHid & HF_MainMenuRank) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hideMainMenuRank));
     const bool restorePlayerMatchRank = !hideOnlyPass && !hidePlayerMatchRank && (((everHid & HF_PlayerMatchRank) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hidePlayerMatchRank));
     const bool restoreSessionListRank = !hideOnlyPass && !hideSessionListRank && (((everHid & HF_SessionListRank) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerRanks && g_appliedCfg.hideSessionListRank));
+    const bool restoreCharSelectRank = !hideOnlyPass && !hideCharSelectRank && (((everHid & HF_CharSelectRank) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerRanks));
     const bool restoreRankChanceL = !hideOnlyPass && !hideRankChanceL && (((everHid & HF_RankChanceL) != 0) || (g_appliedEnabled && g_appliedCfg.hideRankChanceHud && (g_appliedCfg.targetRankChanceHud == 1 || g_appliedCfg.targetRankChanceHud == 3)));
     const bool restoreRankChanceR = !hideOnlyPass && !hideRankChanceR && (((everHid & HF_RankChanceR) != 0) || (g_appliedEnabled && g_appliedCfg.hideRankChanceHud && (g_appliedCfg.targetRankChanceHud == 2 || g_appliedCfg.targetRankChanceHud == 3)));
     const bool restorePanelL = !hideOnlyPass && !hidePanelL && (((everHid & HF_PanelL) != 0) || (g_appliedEnabled && g_appliedCfg.hidePlayerPanels && (g_appliedCfg.targetPanel == 1 || g_appliedCfg.targetPanel == 3)));
@@ -5028,13 +5046,14 @@ static void RunCombinedSweepOnGameThread(bool hideOnlyPass) {
         wantHideNameSide[0] || wantHideNameSide[1] || (!hideOnlyPass && !g_hideNameSideActive.empty());
 
     const bool needMenuRankWork =
-        hideMainMenuRank || hidePlayerMatchRank || hideSessionListRank ||
-        restoreMainMenuRank || restorePlayerMatchRank || restoreSessionListRank ||
+        hideMainMenuRank || hidePlayerMatchRank || hideSessionListRank || hideCharSelectRank ||
+        restoreMainMenuRank || restorePlayerMatchRank || restoreSessionListRank || restoreCharSelectRank ||
         (!hideOnlyPass && !g_cachedMenuRankHides.empty());
     const uint32_t activeMenuRankMask =
         (hideMainMenuRank ? HF_MainMenuRank : 0u) |
         (hidePlayerMatchRank ? HF_PlayerMatchRank : 0u) |
-        (hideSessionListRank ? HF_SessionListRank : 0u);
+        (hideSessionListRank ? HF_SessionListRank : 0u) |
+        (hideCharSelectRank ? HF_CharSelectRank : 0u);
 
     const bool needBattleWork =
         hideWinsL || hideWinsR || hidePowerL || hidePowerR || hideRanksL || hideRanksR ||
@@ -6202,6 +6221,19 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                 ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 80);
             }
         }
+        else if (scTag == SC_CharSelect && params && IsLikelyValidPtr(params) && IsCharSelectSetCurrentRankFunc(fn)) {
+            void* rawRankTex = nullptr;
+            if (SafeReadPtrSEH(reinterpret_cast<const uint8_t*>(params) + 0x08, &rawRankTex) &&
+                IsLiveUObjectFast(reinterpret_cast<SDK::UObject*>(rawRankTex))) {
+                RecordCapturedMenuRankTexture(reinterpret_cast<SDK::UObject*>(rawRankTex));
+            }
+            if ((hfFast & HF_CharSelectRank) != 0) {
+                origPE(obj, fn, params);
+                HideMenuRanksUnderScreenFast(obj, HF_CharSelectRank);
+                ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 80);
+                return true;
+            }
+        }
         else if (scTag == SC_PlayerMatchRoom && params && IsLikelyValidPtr(params)) {
             if (IsPlayerMatchSinglePlayerFunc(fn)) {
                 const auto* raw = reinterpret_cast<const uint8_t*>(params);
@@ -6445,7 +6477,7 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                     targetSavedVis.erase(key);
                 }
             }
-            if (!shouldBlock && (hf & (HF_MainMenuRank | HF_PlayerMatchRank | HF_SessionListRank)) != 0 &&
+            if (!shouldBlock && (hf & HF_MenuRankMask) != 0 &&
                 !g_cachedMenuRankHides.empty()) {
                 const auto it = g_cachedMenuRankHides.find(reinterpret_cast<uintptr_t>(obj));
                 if (it != g_cachedMenuRankHides.end() && (it->second.flagBit & hf) != 0) {
@@ -6487,7 +6519,7 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
 
     // 0a2. Block UMG animations from fading cached menu rank widgets back to opaque
     if (fn && fn == g_setRenderOpacityFunc && params && IsLikelyValidPtr(params) && obj && !obj->IsDefaultObject()) {
-        if ((hfFast & (HF_MainMenuRank | HF_PlayerMatchRank | HF_SessionListRank)) != 0 && !g_cachedMenuRankHides.empty()) {
+        if ((hfFast & HF_MenuRankMask) != 0 && !g_cachedMenuRankHides.empty()) {
             const auto it = g_cachedMenuRankHides.find(reinterpret_cast<uintptr_t>(obj));
             if (it != g_cachedMenuRankHides.end() && (it->second.flagBit & hfFast) != 0) {
                 const float reqOpacity = *reinterpret_cast<const float*>(params);
@@ -6509,7 +6541,7 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
         (fn == g_setBrushFromTextureFunc || fn == g_setBrushFromSoftTextureFunc ||
             fn == g_setBrushResourceObjectFunc || fn == g_setBrushFunc || fn == g_setTexParamFunc)) {
         const uint32_t hf = hfFast;
-        if ((hf & (HF_MainMenuRank | HF_PlayerMatchRank | HF_SessionListRank)) != 0 && !IsArchetypeOrCDOFast(obj)) {
+        if ((hf & HF_MenuRankMask) != 0 && !IsArchetypeOrCDOFast(obj)) {
             const uint32_t screenFlag = FindMenuRankScreenFlagFast(obj);
             if (screenFlag != HF_None && (hf & screenFlag) != 0) {
                 if (fn == g_setBrushFromTextureFunc || fn == g_setBrushResourceObjectFunc) {
@@ -6587,12 +6619,13 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
             g_seenResultNew.erase(key);
         }
         else if (scTag == SC_MainMenu || scTag == SC_PlayerMatchRoom ||
-            scTag == SC_PlayerMatchList || scTag == SC_SessionList) {
+            scTag == SC_PlayerMatchList || scTag == SC_SessionList || scTag == SC_CharSelect) {
             if (scTag == SC_SessionList) {
                 g_sessionRowRankImages.clear();
             }
             const uint32_t dropFlag = (scTag == SC_MainMenu) ? HF_MainMenuRank
-                : (scTag == SC_SessionList ? HF_SessionListRank : HF_PlayerMatchRank);
+                : (scTag == SC_SessionList ? HF_SessionListRank
+                    : (scTag == SC_CharSelect ? HF_CharSelectRank : HF_PlayerMatchRank));
             for (auto it = g_cachedMenuRankHides.begin(); it != g_cachedMenuRankHides.end(); ) {
                 if (it->second.flagBit == dropFlag || !IsCachedRefLive(it->second.ref)) {
                     g_menuRankSavedVis.erase(it->first);
@@ -6789,7 +6822,8 @@ static bool OnTranquilityProcessEventBody(SDK::UObject* obj, SDK::UFunction* fn,
                 }
                 else if ((scTag == SC_MainMenu && (hfFast & HF_MainMenuRank) != 0) ||
                     ((scTag == SC_PlayerMatchRoom || scTag == SC_PlayerMatchList) && (hfFast & HF_PlayerMatchRank) != 0) ||
-                    (scTag == SC_SessionList && (hfFast & HF_SessionListRank) != 0)) {
+                    (scTag == SC_SessionList && (hfFast & HF_SessionListRank) != 0) ||
+                    (scTag == SC_CharSelect && (hfFast & HF_CharSelectRank) != 0)) {
                     ScheduleDelayedTask(DelayedTaskKind::ApplyMenuRanks, obj, 100);
                 }
             }
@@ -8034,7 +8068,7 @@ static void DrawOverlays() {
                 }
 
                 if (ImGui::Checkbox("Hide Player Ranks", &snap.hidePlayerRanks)) optionsChanged = true;
-                HelpMarker("Hides player ranks on the Loading Screen and in Battle, with optional toggles below for Main Menu, Player Match, and Session List. Also hides Promotion/Demotion Chance text underneath ranks in Battle.");
+                HelpMarker("Hides player ranks on Character Select, the Loading Screen, and in Battle, with optional toggles below for Main Menu, Player Match, and Session List. Also hides Promotion/Demotion Chance text underneath ranks in Battle.");
 
                 if (snap.hidePlayerRanks) {
                     ImGui::Indent(16.0f);
