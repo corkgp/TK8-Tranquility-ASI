@@ -56,7 +56,7 @@ All options can be toggled live in-game without restarting or requiring UE4SS, a
 
 * **Hide Player Names:** Replaces player names with character names on the Loading Screen, in Battle, and on the Post-Match Screen, and hides platform and ghost icons in Battle. Fighter names are pulled automatically from Tekken 8's live localization tables (with a manual **Rescan Character Names** button in the menu).
 
-* **Hide Player Ranks:** Hides player ranks on the Loading Screen and in Battle, along with Promotion/Demotion Chance text underneath ranks in Battle. Includes three additional sub-options *(all enabled by default)*:
+* **Hide Player Ranks:** Hides player ranks on Character Select, the Loading Screen, and in Battle, along with Promotion/Demotion Chance text underneath ranks in Battle. Includes three additional sub-options (all enabled by default):
   * **Hide Rank on Main Menu:** Hides your rank badge on the Main Menu.
   * **Hide Rank in Player Match:** Hides player rank badges on the Player Match lobby VS banner and Member List.
   * **Hide Rank in Session List:** Hides host rank badges on the Player Match Session List browser.
